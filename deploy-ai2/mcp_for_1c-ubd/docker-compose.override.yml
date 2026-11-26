@@ -48,6 +48,10 @@ services:
     ports: !override
       - "127.0.0.1:7574:7474"
       - "127.0.0.1:7787:7687"
+    # Cap Neo4j so FULL indexer + Neo4j cannot exhaust WSL2 (~15–16 GiB).
+    # Live ADM-SAPHX-TECH uses mem_limit 8g with heap 2g..4g / pagecache 3g;
+    # template keeps a safer default for new installs (tune up on the stand).
+    mem_limit: 4g
     environment:
       - NEO4J_server_memory_heap_initial__size=1g
       - NEO4J_server_memory_heap_max__size=2g
@@ -64,6 +68,13 @@ services:
     # Job create inherits this; reset so live Neo4j container_name is not recreated.
     depends_on: !reset
     restart: "no"
+    # Stage0 / incident 2026-11-26: Contour one-shot FULL extends this service.
+    # METADATA_MAX_ITERATIONS=1 avoids resolve iter2 WSL/Docker hang (E2/E6).
+    # Trade-off: skips late INFERRED_TYPE saturation; iter1 ~99.99% call resolve.
+    # Raise to 2–3 only after mem_limit + pass_result=None are proven on stand.
+    mem_limit: 6g
+    environment:
+      - METADATA_MAX_ITERATIONS=1
 
 networks:
   default:
