@@ -63,7 +63,15 @@ contour cleanup --dry-run
 
 `intake` только валидирует и переносит пакет в `accepted/`; индексация — через `contour update`.
 
-Если `reads_closed=1`, MCP остаётся закрытым до успешной проверки / `contour open`. Ручное восстановление сети: [checks/stand_close_reads.md](checks/stand_close_reads.md) §6.
+`reads_closed:<db>:<layer>=1` — **мета-флаг окна записи**, а не остановленный контейнер: graph MCP не гасится `docker stop`. В финальной записи Neo4j (~5 мин ночью) граф может быть неполным — MCP отвечает с пометкой `degraded` (принятый компромисс, см. [AGENT.md](AGENT.md) §6). Если после сбоя флаг остался (алерт покажет сервис и команду) — `contour open --database <db> --force`: сбросит флаги и поднимет graph MCP, если он остановлен. Подробности: [checks/stand_close_reads.md](checks/stand_close_reads.md) §6.
+
+Что ещё делает Contour:
+
+- **Осиротевшие runs.** После падения/ребута незакрытые `runs` закрываются как `failed`, зависшие `building`/`indexing` сбрасываются в `failed` (опубликованная ревизия не меняется) — но только когда в Docker нет живого/неопределённого writer этой базы.
+- **`observe_deadline`.** `schedule.observe_deadline: "07:00"` ограничивает наблюдение за уже запущенным писателем: `min(runtime.writer_max_observe_seconds, время до дедлайна)`. Не успевший graph-контейнер **останавливается** (`docker stop -t 30`), лог сохраняется, job → `failed` с синтетическим `exit_code=-15`, FULL остаётся нужным (`graph_full_needed=1`), прогон `deferred`. `--force-window` снимает и окно, и `observe_deadline`. Если дедлайн уже прошёл до старта — база откладывается без запуска писателя.
+- **BSL.** `bsl-indexer` daemon — единственный писатель `index.db`: Contour ждёт `ready` демона (2 опроса подряд) и проверяет `stats`, `docker exec ... index/clean` не используется. При `error`/`unwatched`/пустом индексе job `bsl_index` → `failed`, в `log_path` — статус демона и хвост `daemon.log`.
+- **Публикация графа** требует `ownership == ok` (сирот < 1.0%, а не строго 0).
+- **`METADATA_MAX_ITERATIONS=1`** — осознанный trade-off: без позднего насыщения `:INFERRED_TYPE`, зато FULL стабильно укладывается в ночь и не клинит WSL2. Возврат на 2–3 итерации — после замера peak RSS на 2–3 зелёных прогонах.
 
 ### systemd
 

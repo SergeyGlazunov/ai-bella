@@ -52,7 +52,8 @@
 
 См. [contour.example.yaml](contour.example.yaml). Ключевое:
 
-- окно `01:30–06:00` `Asia/Vladivostok`; вне окна — `deferred`, без старта новой записи;
+- окно `01:30–06:00` `Asia/Vladivostok`; вне окна — `deferred`, без старта новой записи; `schedule.observe_deadline: "07:00"` — предел наблюдения за уже запущенным писателем (см. §6.7);
+- `METADATA_MAX_ITERATIONS=1` (оверлей УБД) — осознанный trade-off: режем позднее насыщение `:INFERRED_TYPE` ради стабильности стенда и укладки FULL в ночь (~1.5–2.5+ ч, не SLA). Возврат на 2–3 итерации — только после замера peak RSS/длительности на 2–3 зелёных прогонах;
 - `duration_warn_seconds: null` не блокирует запись в окне (не hard-stop);
 - `alert.command` — один канал, текст на stdin;
 - `kb` / `mdm` в v1 — ошибка validate.
@@ -75,14 +76,16 @@ ready =
 
 Полный порядок — в коде `controller/src/contour/reconcile.py`. Контракты:
 
-1. `flock`; Docker ping; добить/наблюдать живые jobs.
+1. `flock`; Docker ping; добить/наблюдать живые jobs. Если `reap` вернул `idle` (нет `busy`/`unknown`), осиротевшие `runs` (`finished_at IS NULL` после краша/ребута) закрываются как `failed`, `layer_state building` и `lifecycle indexing` → `failed`; `published_revision` не меняется. При `busy`/`unknown` — не трогать.
 2. Адаптеры probes/idle **до** close.
-3. **Close reads:** graph — `docker stop` до not running. BSL code-index — **не** отключать от WebUI-сети (WAL читается параллельно с индексом; сбой базы не гасит чат). IdleProbe: `integrations/idle_bsl.sh`. Не `daemon stop` / не `docker stop bsl-indexer`. Флаг `reads_closed` = окно записи/непроверенный индекс, не сетевая ампутация.
+3. **Close reads (graph и code_index — только мета-флаги):** `reads_close_requested:<db>:<layer>` / `reads_closed:<db>:<layer>` — метаданные активного окна записи оркестратора. Контейнер graph MCP **не** останавливается (`docker stop` убран); BSL code-index **не** отключается от WebUI-сети (WAL читается параллельно с индексом). `open_layer("graph")` сохраняет самовосстановление: если graph MCP остановлен извне — `docker start`, затем флаги сбрасываются. Источник истины о свежести — `database_state.lifecycle_status`, `layer_state`, `published_revision` и `ownership_report`. IdleProbe: `integrations/idle_bsl.sh`. Не `daemon stop` / не `docker stop bsl-indexer`.
+   **Принятое окно torn read:** вычисление графа идёт в RAM, MCP отдаёт целый вчерашний (stale) граф; в финальной записи Neo4j (`clear_metadata_layer` → `write_graph` → `clear_code_layer` → `write_code_graph`, порядка ~5 мин ночью) граф временно неполон — MCP помечает ответы `degraded` по `ownership_report`. Это осознанный компромисс вместо `docker stop` MCP.
 4. Watcher: не вырезать `[[paths]]` из `daemon.toml` (изоляция — сеть/флаги). Heal `.bak` при повреждении toml.
 5. **Activate = in-place** (git checkout / mirror) — тот же inode каталога. Не `published.replace(previous)`. Preserve `.code-index`.
 6. После activate: assert mount `/repos/SRC`; **`docker restart` только если assert упал**, не каждую ночь.
-7. Index на стабильном дереве; BSL без `--force` из лога; graph FULL только exit **3**.
-8. Verify; перед publish/open code_index — mount healthy + `index.db` не пустой; иначе не публиковать. Graph после сбоя можно оставить закрытым; BSL MCP остаётся на сети.
+7. Index на стабильном дереве; BSL без `--force` из лога; graph FULL только exit **3**. BSL: единственный писатель `index.db` — демон `bsl-indexer` (его watcher); Contour **не** вызывает `docker exec bsl-indexer index|clean`, а ждёт `ready` демона (≥2 опроса подряд) и проверяет `stats files > 0`.
+   **Observe deadline:** `schedule.window_*` гейтит только *старт*. Уже запущенный писатель наблюдается не дольше `min(runtime.writer_max_observe_seconds, до schedule.observe_deadline)`; по исчерпании Contour **останавливает** контейнер графа (`docker stop -t 30`), снимает лог, помечает job `failed` с синтетическим `exit_code = -15` (`NULL`, если stop не удался), `graph_full_needed` остаётся `1`, прогон `deferred`. `--force-window` снимает и окно, и `observe_deadline` (остаётся только `writer_max_observe_seconds`). Если дедлайн уже прошёл до старта — немедленный defer без запуска писателя.
+8. Verify; перед publish/open code_index — mount healthy + `index.db` не пустой; иначе не публиковать. Graph: `ownership_report.state == ok` (порог сирот `ORPHAN_ALARM_PCT = 1.0%`, не `orphan == 0`) — иначе не `mark_published`. После `WriterStillAlive`/`WriteWindowClosed`/сбоя после activate `reads.open()` вызывается всегда; run → `deferred`/`failed`, слой `failed`, публикации нет.
 9. Prune legacy `*.prev-*` только если inode не смонтирован в BSL.
 10. Успех только при согласованных индексах; иначе не `published`, алерт. Identity-gate recovery не должна блокировать git fetch, если upstream уже впереди.
 
@@ -96,7 +99,7 @@ ready =
 
 ## 8. Приёмка (кратко)
 
-Существующий пользователь WebUI; те же модели; УБД-инструменты отвечают; вне окна запись не стартует; kill оркестратора не даёт второго писателя; failed → алерт; graph может остаться закрытым до успешной проверки, BSL MCP не ампутировать от чата.
+Существующий пользователь WebUI; те же модели; УБД-инструменты отвечают; вне окна запись не стартует; kill оркестратора не даёт второго писателя; failed → алерт; graph MCP не гасится `docker stop` (окно записи = мета-флаги, возможен ~5-мин torn read с пометкой `degraded`), BSL MCP не ампутировать от чата.
 
 ## 9. Статус
 

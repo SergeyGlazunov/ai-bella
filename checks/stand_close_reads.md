@@ -1,20 +1,29 @@
 # Stand gate: Close UBD reads
 
 **Host:** ADM-SAPHX-TECH (боевой контур).  
-**Purpose:** Доказать, что закрытие чтения MCP совпадает с `contour.reads.apply_close`: graph останавливается; BSL `serve` жив, но недоступен из сети чата; idle без `docker stop` контейнера. Нужно перед cutover.  
-**Package:** `contour.reads` — `apply_close`, `verify_closed`, `wait_server_idle`.
+**Purpose:** Доказать, что «закрытие чтения» совпадает с `contour.reads`: это **мета-флаги окна записи** (`reads_close_requested:<db>:<layer>`, `reads_closed:<db>:<layer>`), а **не** `docker stop` graph MCP и не отключение BSL от сети чата. Нужно перед cutover.  
+**Package:** `contour.reads` — `DatabaseReadController.close_layer/open_layer`, `apply_close`, `verify_closed`, `wait_server_idle`.
 
 Имена ниже — **prod**. Для ai2: graph/BSL/сеть из [deploy-ai2/README.md](../deploy-ai2/README.md); сеть чата обычно `ai2-stack`, не `ai-stack_default`.
 
-Do not use: `docker stop bsl-indexer`, `bsl-indexer daemon stop`, sleep-N as drain, ESTABLISHED-only as idle proof.
+Do not use: `docker stop mcp-metadata-graph` как «закрытие», `docker stop bsl-indexer`, `bsl-indexer daemon stop`, sleep-N as drain, ESTABLISHED-only as idle proof.
 
-**Contract:** required close = **graph stop + disconnect from WebUI network**. Host firewall DROP on published BSL port is **optional** (best-effort; not part of `verify_closed`).
+## Контракт (кратко)
+
+| Что | Поведение |
+| --- | --- |
+| `close_layer("graph")` / `apply_close` | **Не** вызывает `docker stop`. Ставит `reads_close_requested:<db>:graph=1` и `reads_closed:<db>:graph=1`. `graph_mcp` остаётся `running`. |
+| `verify_closed` / `_layer_verify_closed("graph")` | Всегда `True` (мета-закрытие); статус контейнера не проверяется. |
+| `open_layer("graph")` | Самовосстановление: если `graph_mcp` не `running` (остановлен извне / после ребута) → `docker start`; затем флаги `reads_closed` и `reads_close_requested` сбрасываются. |
+| `close_layer("code_index")` | IdleProbe обязан быть idle; BSL остаётся в сети чата (WAL). Флаг — окно записи. |
+| Окно записи Neo4j | Граф считается в RAM (MCP отдаёт целый вчерашний `stale`). Финальная запись (`clear_metadata_layer` → `write_graph` → `clear_code_layer` → `write_code_graph`, ~3–7 мин ночью) — **принятое окно torn read**: ответы MCP помечаются `degraded` через `ownership_report`. |
+| Источник истины | `database_state.lifecycle_status`, `layer_state.<db>.<layer>.status`, `published_revision`, `ownership_report.state == ok` (в `verify.py`). |
 
 | Config field | Stand value |
 | --- | --- |
 | `graph_mcp` | `mcp-metadata-graph` |
 | `bsl_container` | `bsl-indexer` |
-| `bsl_publish_port` | `8011` (optional firewall only) |
+| `bsl_publish_port` | `8011` |
 | `webui_network` | `ai-stack_default` |
 
 Run from Windows + Git Bash (`MSYS_NO_PATHCONV=1`) or WSL with Docker CLI on the stand Engine.
@@ -23,109 +32,68 @@ Run from Windows + Git Bash (`MSYS_NO_PATHCONV=1`) or WSL with Docker CLI on the
 
 ## Preconditions
 
-- `mcp-metadata-graph` and `bsl-indexer` containers exist and are normally **running**.
-- `bsl-indexer` is attached to network `ai-stack_default` before the test (verify in step 0).
-- Optional but useful: note baseline MCP clients / open WebUI sessions (they will lose graph/BSL reads during the test).
-- Schedule a maintenance window; restore (section 6) is mandatory even on pass.
+- `mcp-metadata-graph` и `bsl-indexer` существуют и в норме **running**.
+- `bsl-indexer` подключён к `ai-stack_default` (шаг 0).
+- Нет живого writer (`contour status`, `docker ps --filter name=contour-graph-`).
+- Запланировать окно обслуживания; шаг 6 (restore) обязателен даже при PASS.
 
 ---
 
-## 0. Baseline snapshot (optional, recommended)
+## 0. Baseline snapshot (рекомендуется)
 
 ```bash
 docker inspect -f '{{.State.Status}}' mcp-metadata-graph
 docker inspect -f '{{.State.Status}}' bsl-indexer
 docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' bsl-indexer
+contour --config /etc/ai-contour/contour.yaml status --database ubd
 ```
 
-Save output for the stand log in `STATUS.md`.
+Сохранить вывод в `STATUS.md`.
 
 ---
 
-## 1. Close graph MCP (cancel in-flight)
+## 1. Graph close НЕ останавливает контейнер
+
+Через Python (или во время реального `contour update`) проверить, что после закрытия слоя graph:
 
 ```bash
-docker stop mcp-metadata-graph
-```
+sqlite3 /srv/ai-contour/state/state.db \
+  "select key,value from meta where key like 'reads_close%:ubd:graph';"
+# ожидаем reads_close_requested:ubd:graph=1 и reads_closed:ubd:graph=1 во время записи
 
-Wait until the container is **not** running:
-
-```bash
-until [ "$(docker inspect -f '{{.State.Status}}' mcp-metadata-graph 2>/dev/null)" != "running" ]; do
-  sleep 1
-done
 docker inspect -f '{{.State.Status}}' mcp-metadata-graph
 ```
 
-**Pass:** status is `exited` (or anything other than `running`).
+**Pass:** флаги выставлены, статус `mcp-metadata-graph` остаётся **`running`**.
 
-**Fail:** still `running` after reasonable wait → **blocker**; run restore (section 6) and stop.
-
-Graph stop **cancels** in-flight graph handlers (process gone). This is the primary drain signal for graph.
+**Fail:** `mcp-metadata-graph` остановлен самим оркестратором (`docker stop` в логах/`docker events`) → регрессия контракта.
 
 ---
 
-## 2. Block BSL MCP from chat stack
-
-### 2a. Firewall on host port 8011 — **optional**
-
-Skip on ADM-SAPHX-TECH unless you deliberately harden host publish. If skipping, record `firewall=skipped` in `STATUS.md`.
+## 2. BSL остаётся в сети чата
 
 ```bash
-# Optional — Linux/WSL only; not required for package verify_closed
-sudo iptables -I INPUT -p tcp --dport 8011 -j DROP
-sudo iptables -C INPUT -p tcp --dport 8011 -j DROP && echo drop-ok
+docker network inspect ai-stack_default -f '{{range .Containers}}{{.Name}} {{end}}' | tr ' ' '\n' | grep -x bsl-indexer
 ```
 
-### 2b. Disconnect from WebUI network — **required**
-
-Keeps the container up for `docker exec` but removes MCP from the chat stack network:
-
-```bash
-docker network disconnect ai-stack_default bsl-indexer
-docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' bsl-indexer
-```
-
-**Pass:** `ai-stack_default` **not** listed.
-
-**Do not** `docker stop bsl-indexer`.
+**Pass:** `bsl-indexer` в `ai-stack_default` на всём протяжении записи (WAL читается параллельно). **Do not** `docker network disconnect` и **do not** `docker stop bsl-indexer`.
 
 ---
 
-## 3. Verify closed
+## 3. Verify closed (пакет)
 
-Package `verify_closed` is **graph + network** (two checks). Container/`serve` liveness is a **stand-only extra**.
-
-### 3a. Package `verify_closed` (required)
-
-Both must be true:
-
-```bash
-# Graph not running
-[ "$(docker inspect -f '{{.State.Status}}' mcp-metadata-graph)" != "running" ] && echo graph-closed
-
-# BSL off ai-stack network
-! docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' bsl-indexer | grep -q ai-stack_default && echo network-closed
-```
-
-**Fail any package check** → **blocker**; restore (section 6).
-
-### 3b. Stand-only extra: BSL container / `serve` still alive
+`verify_closed(cfg, docker)` возвращает `True` независимо от статуса graph MCP — это мета-закрытие. Дополнительно, стенд-only:
 
 ```bash
 [ "$(docker inspect -f '{{.State.Status}}' bsl-indexer)" = "running" ] && echo container-running
 docker top bsl-indexer | grep -Eq '[b]sl-indexer serve' && echo serve-alive
 ```
 
-Container not `running` or `serve` gone after network steps means close-reads broke the daemon — not a stand PASS even if idle probe looks quiet.
+Контейнер не `running` или `serve` пропал → close-reads сломал демон, не PASS.
 
 ---
 
 ## 4. Prove BSL server idle (IdleProbe)
-
-After disconnect, prove **server-side work** is idle. ESTABLISHED on 8011 is auxiliary only.
-
-### 4a. IdleProbe — proven 2026-09-21
 
 ```bash
 # From kit root; Git Bash needs MSYS_NO_PATHCONV=1
@@ -134,38 +102,36 @@ After disconnect, prove **server-side work** is idle. ESTABLISHED on 8011 is aux
 # Fail: exit 1 (fail-closed)
 ```
 
-Wire the same script as `docker.idle_probe` for package `wait_server_idle`.
-
-Sleep-N is **not** drain.
+Тот же скрипт — `docker.idle_probe` для `wait_server_idle`. Sleep-N is **not** drain. `wait_server_idle` больше не требует остановки graph MCP.
 
 ---
 
-## 5. Optional: in-flight cancellation spot-check
+## 5. Окно torn read (наблюдение)
 
-If graph had active work before step 1, confirm handlers did not survive stop. Record in `STATUS.md`. Not a substitute for step 4.
+Во время финальной записи FULL (первые минуты после `clear_metadata_layer`) вызвать `metadata_stats` у graph MCP:
+
+- ожидается `code.ownership.degraded = true` / `state != ok`, пока граф неполон;
+- после `write_code_graph` и `fingerprint_write` — `state == ok`, `degraded = false`.
+
+Записать фактическую длительность окна (ориентир ~3–7 мин) в `STATUS.md`.
 
 ---
 
-## 6. Restore (always)
+## 6. Restore / self-heal
 
-Reverse order: start graph → reconnect network → remove optional firewall if applied.
+`open_layer("graph")` сам делает `docker start`, если graph MCP остановлен. Ручной вариант:
 
 ```bash
+contour --config /etc/ai-contour/contour.yaml open --database ubd --force   # сбросить флаги + самовосстановление
+# или
 docker start mcp-metadata-graph
 until [ "$(docker inspect -f '{{.State.Status}}' mcp-metadata-graph 2>/dev/null)" = "running" ]; do sleep 1; done
-
-docker network connect ai-stack_default bsl-indexer
-
-# Only if step 2a was applied:
-# sudo iptables -D INPUT -p tcp --dport 8011 -j DROP
-
-docker inspect -f '{{.State.Status}}' mcp-metadata-graph
-docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' bsl-indexer
+docker network connect ai-stack_default bsl-indexer   # только если контейнер оказался вне сети
 ```
 
-**Pass restore:** graph `running`, `bsl-indexer` on `ai-stack_default`.
+**Pass restore:** graph `running`, `bsl-indexer` на `ai-stack_default`, `reads_closed:ubd:*` пусты.
 
-If restore fails, treat as **incident** — do not proceed to cutover until MCP is healthy again.
+Если алерт ночного прогона содержит строку `reads_closed flag still set ... contour open --database ubd --force` — выполнить эту команду.
 
 ---
 
@@ -173,8 +139,8 @@ If restore fails, treat as **incident** — do not proceed to cutover until MCP 
 
 | Result | Criteria |
 | --- | --- |
-| **PASS** | Package `verify_closed` (graph not running + network disconnect); stand-only: container `running` + `serve` alive; IdleProbe idle; restore successful. Firewall optional. |
-| **FAIL (blocker)** | Graph won't stop; still on `ai-stack_default`; idle not provable; only ESTABLISHED=0 used as proof; container/`serve` dead; restore incomplete |
+| **PASS** | Флаги `reads_closed` ставятся/снимаются; graph MCP не останавливается оркестратором; `open_layer("graph")` поднимает внешне остановленный MCP; BSL в сети чата; IdleProbe idle; окно torn read помечено `degraded`; restore OK |
+| **FAIL (blocker)** | Оркестратор делает `docker stop graph_mcp`; BSL отключён от сети; idle не доказан; флаги `reads_closed` не сброшены после успеха; `ownership` не `ok` после FULL |
 
 On **FAIL:** do **not** cut over. Record commands tried and failure mode in `STATUS.md` (stand section).
 
@@ -182,10 +148,10 @@ On **FAIL:** do **not** cut over. Record commands tried and failure mode in `STA
 
 ## Record results
 
-After a live run, operator updates `STATUS.md`:
+После живого прогона оператор обновляет `STATUS.md`:
 
 - **Stand → Close reads:** PASS or FAIL
 - Exact **IdleProbe** command
-- Whether firewall was skipped or applied
+- Фактическая длительность окна torn read
 - Restore verified yes/no
 - Date / operator initials (no secrets)

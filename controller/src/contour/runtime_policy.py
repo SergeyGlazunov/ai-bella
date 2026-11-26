@@ -17,8 +17,11 @@ class RuntimePolicy:
     writer_observation_budget_seconds: float = 300.0
     # Total time one writer stage is observed in the same night before
     # deferring (WriterStillAlive). Must cover real stage durations (UBD graph
-    # FULL measured ~5.3 h). Running jobs are never killed. Overridable per
-    # stand via runtime.writer_max_observe_seconds.
+    # FULL ~1.5-2.5+ h with METADATA_MAX_ITERATIONS=1; ~5.3 h measured before).
+    # ``wait`` itself never kills; on WriterStillAlive the graph job path stops
+    # the writer (docker stop, synthetic exit_code -15), keeps its log and
+    # defers. Effective cap is also bounded by schedule.observe_deadline unless
+    # --force-window. Overridable per stand via runtime.writer_max_observe_seconds.
     writer_max_observe_seconds: float = 21600.0
 
 
