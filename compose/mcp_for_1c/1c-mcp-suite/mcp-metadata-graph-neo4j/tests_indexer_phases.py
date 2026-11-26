@@ -89,6 +89,7 @@ class PhaseCase(unittest.TestCase):
         self.events: list[str] = []
         self.saved = {}
         for name in ("Neo4j", "run_xml_phase", "run_bsl_phase",
+                     "run_full_reindex",
                      "fingerprint_write", "fingerprint_workspace_multi",
                      "fingerprint_get_meta", "fingerprint_matches",
                      "check_ownership", "relations_snapshot_write",
@@ -98,6 +99,7 @@ class PhaseCase(unittest.TestCase):
         indexer.Neo4j = FakeNeo
         indexer.run_xml_phase = self._xml_phase
         indexer.run_bsl_phase = self._bsl_phase
+        indexer.run_full_reindex = self._full_reindex
         indexer.fingerprint_write = self._fp_write
         indexer.fingerprint_workspace_multi = lambda *a, **kw: (
             {".xml": "xml-new", ".bsl": "bsl-new"},
@@ -136,6 +138,13 @@ class PhaseCase(unittest.TestCase):
     def _xml_phase(self, neo, src_dir, cfg_name):
         self.events.append("phase1")
         return 0
+
+    def _full_reindex(self, neo, src_dir, cfg_name):
+        # Release 1 / Stage 1: FULL = обе фазы в памяти + короткая запись.
+        # Для этих тестов важна лента событий, поэтому те же phase1/phase2.
+        self.events.append("phase1")
+        self.events.append("phase2")
+        return self.bsl_rc
 
     def _bsl_phase(self, neo, src_dir):
         self.events.append("phase2")

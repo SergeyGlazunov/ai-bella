@@ -245,6 +245,16 @@ def _job_identity(stage: str) -> tuple[str, str]:
     return name, name
 
 
+# Release 1 / Stage 1. Compose `extends: file:` reads only the referenced file
+# and does NOT see the sibling docker-compose.override.yml, so the UBD overlay's
+# METADATA_MAX_ITERATIONS / mem_limit would silently not reach the one-shot FULL
+# container (back to the default 8 iterations and HostConfig.Memory=0). Keep
+# these in sync with deploy-ai2/mcp_for_1c-ubd/docker-compose.override.yml
+# (metadata-indexer); tests/test_ubd_overlay.py enforces it.
+GRAPH_FULL_MAX_ITERATIONS = 1
+GRAPH_FULL_MEM_LIMIT = "6g"
+
+
 def _build_override(
     stage: str,
     base_service: str,
@@ -253,9 +263,11 @@ def _build_override(
     base_file: str,
 ) -> str:
     extra = (
+        f"    mem_limit: {GRAPH_FULL_MEM_LIMIT}\n"
         "    environment:\n"
         "      - METADATA_FORCE_REINDEX=true\n"
         "      - NEO4J_TIMEOUT_SEC=3600\n"
+        f"      - METADATA_MAX_ITERATIONS={GRAPH_FULL_MAX_ITERATIONS}\n"
         if stage == "graph_full"
         else '    entrypoint: ["python"]\n    command: ["/app/apply_changes.py"]\n'
     )

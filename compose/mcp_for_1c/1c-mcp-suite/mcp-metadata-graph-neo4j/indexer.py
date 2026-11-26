@@ -61,7 +61,9 @@ from graph_writer import (
 from partial_fingerprint import scan_workspace, write_stored
 from progress_log import human_bytes, human_sec
 from bsl_parser import walk_workspace_bsl
-from bsl_resolver import build_call_graph, build_index_from_neo4j
+from bsl_resolver import (
+    build_call_graph, build_index_from_graph, build_index_from_neo4j,
+)
 
 # A-2: сверка «вход против выхода» по всем шагам, где вход известен.
 # FIX-27: проверка результата — сколько процедур осталось без владельца.
@@ -217,9 +219,29 @@ def run_bsl_phase(neo: Neo4j, src_dir: Path) -> int:
                  len(index.common_modules), len(index.callable_ids),
                  len(index.metadata_full_set), time.time() - t0)
 
+    # Release 1 / Stage 1: резолв (часы) считается ДО clear_code_layer. Если он
+    # упадёт или будет оборван, слой кода в Neo4j остаётся нетронутым.
     log_bsl.info("Собираем code_graph с резолвом (Day-2)…")
     t0 = time.time()
     code_graph = build_call_graph(modules, index)
+    _log_code_graph(code_graph, modules, n_procs, t0)
+
+    log_bsl.info("Очищаем прежний слой кода в Neo4j…")
+    deleted = clear_code_layer(neo)
+    log_bsl.info("  ✓ удалено: %d", deleted["deleted_nodes"])
+
+    log_bsl.info("Пишем в Neo4j (батчи UNWIND)…")
+    t0 = time.time()
+    summary = write_code_graph(neo, code_graph)
+    log_bsl.info("  ✓ записано за %.2f с", time.time() - t0)
+    log_bsl.info("  узлы: %s", summary["nodes_written"])
+    log_bsl.info("  рёбра: %s", summary["edges_written"])
+    return 0
+
+
+def _log_code_graph(code_graph: dict, modules: list, n_procs: int,
+                    t0: float) -> None:
+    """Сводка по собранному code_graph + сверки TALLIES (без записи в Neo4j)."""
     s = code_graph["stats"]
     log_bsl.info(
         "  ✓ узлов Module=%d, Callable=%d, Parameter=%d, CallSite=%d, Type=%d; "
@@ -285,16 +307,114 @@ def run_bsl_phase(neo: Neo4j, src_dir: Path) -> int:
         for reason, n in sorted(s["reason_counts"].items(), key=lambda x: -x[1])[:8]:
             log_bsl.info("    %s: %d", reason, n)
 
+
+def _build_modules_info_from_graph(graph: dict) -> dict[str, dict]:
+    """То же, что `_build_modules_info_from_neo4j`, но из build_graph() в памяти."""
+    result: dict[str, dict] = {}
+    for n in graph.get("meta_nodes") or []:
+        if n.get("kind_eng") != "CommonModule":
+            continue
+        props = n.get("properties") or {}
+        result[n["id"]] = {
+            "is_server": bool(props.get("Server", True)),
+            "is_client": bool(
+                props.get("ClientManagedApplication", False)
+                or props.get("ClientOrdinaryApplication", False)
+            ),
+        }
+    return result
+
+
+def run_full_reindex(neo: Neo4j, src_dir: Path, cfg_name: str) -> int:
+    """
+    Release 1 / Stage 1. FULL (XML + BSL) с безопасным порядком (E3).
+
+      1. Фаза 1 в памяти: walk_workspace -> build_graph (Neo4j не трогается).
+      2. Фаза 2 в памяти: walk_workspace_bsl -> build_call_graph с индексом
+         из графа фазы 1 (Neo4j не трогается). Это часы работы.
+      3. Только потом короткое окно записи (~3–7 мин):
+         clear_metadata_layer -> write_graph -> clear_code_layer ->
+         write_code_graph. Снимок рёбер, отпечатки и сеед частичного
+         состояния пишет main() сразу после (в этом порядке).
+
+    Любое исключение/код возврата на шагах 1–2 оставляет Neo4j как есть —
+    MCP продолжает отдавать вчерашний целый граф.
+    """
+    # ─ 1. XML в памяти ─
+    log.info("Парсим XML…")
+    t0 = time.time()
+    xml_tally = TALLIES.stage("разбор XML метаданных", unit="файл", log=log)
+    objects = walk_workspace(src_dir, tally=xml_tally)
+    log.info("  ✓ объектов: %d (за %.2f с)", len(objects), time.time() - t0)
+    xml_tally.report(hint="проверьте выгрузку: конфигуратор битых XML не даёт")
+    if not objects:
+        log.error("XML-парсер ничего не нашёл — выход")
+        return 2
+
+    log.info("Собираем граф…")
+    t0 = time.time()
+    graph = build_graph(objects)
+    s = graph["stats"]
+    log.info("  ✓ узлов %d + %d + %d + %d + %d + %d; рёбер %d (за %.2f с)",
+             s["meta_objects"], s["attributes"], s["tabular_sections"],
+             s["forms"], s["enum_values"], s["type_nodes"],
+             s["edges_total"], time.time() - t0)
+    if graph["unresolved"]:
+        log.warning("Неразрешённых ссылок: %d", s["unresolved_refs"])
+        for ref, c in sorted(graph["unresolved"].items(), key=lambda x: -x[1])[:10]:
+            log.warning("  %s: %d", ref, c)
+
+    # ─ 2. BSL + резолв в памяти ─
+    log_bsl.info("Парсим BSL (в памяти, Neo4j не трогаем)…")
+    t0 = time.time()
+    bsl_tally = TALLIES.stage("разбор BSL", unit="файл", log=log_bsl,
+                              min_keep_ratio=0.9)
+    modules = walk_workspace_bsl(
+        src_dir, modules_info=_build_modules_info_from_graph(graph),
+        tally=bsl_tally)
+    n_procs = sum(len(m.procedures) for m in modules)
+    log_bsl.info("  ✓ модулей: %d, процедур/функций: %d (за %.2f с)",
+                 len(modules), n_procs, time.time() - t0)
+    bsl_tally.report(hint="схема путей — classify_bsl_path() в bsl_parser.py")
+
+    log_bsl.info("Строим индекс резолвера из графа в памяти…")
+    t0 = time.time()
+    index = build_index_from_graph(graph, modules)
+    log_bsl.info("  ✓ common_modules=%d, callable_ids=%d, metadata_objects=%d (за %.2f с)",
+                 len(index.common_modules), len(index.callable_ids),
+                 len(index.metadata_full_set), time.time() - t0)
+
+    log_bsl.info("Собираем code_graph с резолвом (Day-2)…")
+    t0 = time.time()
+    code_graph = build_call_graph(modules, index)
+    _log_code_graph(code_graph, modules, n_procs, t0)
+
+    # ─ 3. Короткая фаза записи в Neo4j ─
+    log.info("Резолв готов — начинается короткое окно записи в Neo4j "
+             "(torn read до его конца)")
+    t_write = time.time()
+    log.info("Очищаем прежний слой метаданных в Neo4j…")
+    deleted = clear_metadata_layer(neo)
+    log.info("  ✓ удалено: %d", deleted["deleted_nodes"])
+
+    log.info("Пишем слой метаданных в Neo4j (батчи UNWIND)…")
+    t0 = time.time()
+    summary = write_graph(neo, graph, config_name=cfg_name)
+    log.info("  ✓ записано за %.2f с", time.time() - t0)
+    log.info("  узлы: %s", summary["nodes_written"])
+    log.info("  рёбра: %s", summary["edges_written"])
+
     log_bsl.info("Очищаем прежний слой кода в Neo4j…")
     deleted = clear_code_layer(neo)
     log_bsl.info("  ✓ удалено: %d", deleted["deleted_nodes"])
 
-    log_bsl.info("Пишем в Neo4j (батчи UNWIND)…")
+    log_bsl.info("Пишем слой кода в Neo4j (батчи UNWIND)…")
     t0 = time.time()
     summary = write_code_graph(neo, code_graph)
     log_bsl.info("  ✓ записано за %.2f с", time.time() - t0)
     log_bsl.info("  узлы: %s", summary["nodes_written"])
     log_bsl.info("  рёбра: %s", summary["edges_written"])
+    log.info("  ✓ окно записи Neo4j заняло %s", human_sec(time.time() - t_write))
     return 0
 
 
@@ -495,12 +615,22 @@ def main() -> int:
     # ─ Фаза 1 (XML) ─────────────────────────────────────────
     # FIX-27: отпечаток слоя XML ждёт успешной фазы 2 — см. ниже.
     xml_fp_pending = False
+    # Release 1 / Stage 1: FULL (XML+BSL) считается целиком в памяти и пишется
+    # в Neo4j коротким окном — см. run_full_reindex.
+    full_done = False
     if xml_needs_reindex:
         if xml_same:
             log.info("Фаза 1: %s, но форс включён — переиндексация", xml_why)
         else:
             log.info("Фаза 1: %s — переиндексация", xml_why)
-        rc = run_xml_phase(neo, src_dir, cfg_name)
+        if skip_bsl:
+            # R&D-режим: фаза 2 не нужна, прежний путь «только XML».
+            rc = run_xml_phase(neo, src_dir, cfg_name)
+        else:
+            log.info("FULL: XML и BSL считаются в памяти, Neo4j не "
+                     "трогается до готовности резолва")
+            rc = run_full_reindex(neo, src_dir, cfg_name)
+            full_done = rc == 0
         if rc != 0:
             return rc
         # После clear_metadata_layer Module-узлы исчезли — фаза 2 ОБЯЗАНА пройти.
@@ -545,7 +675,15 @@ def main() -> int:
                             "полностью. Это намеренно.")
         return 0
 
-    if bsl_needs_reindex:
+    # Отпечатки пишутся ПОСЛЕ снимка рёбер (Release 1 / Stage 1), список
+    # собираем здесь, пишем ниже в фиксированном порядке.
+    fp_pending_writes: list[tuple[str, str]] = []
+    if full_done:
+        log_bsl.info("Фаза 2 выполнена внутри FULL (в памяти, до записи)")
+        fp_pending_writes.append((fp_bsl_new, "bsl_source"))
+        fp_pending_writes.append((fp_xml_new, "metadata_xml"))
+        xml_fp_pending = False
+    elif bsl_needs_reindex:
         if bsl_same and force_bsl:
             log_bsl.info("Фаза 2: %s, но форс включён — переиндексация", bsl_why)
         elif bsl_same:
@@ -558,12 +696,9 @@ def main() -> int:
                 log.error("Фаза 2 не отработала (код %d) — отпечаток XML не "
                           "сохранён, следующий запуск повторит обе фазы.", rc)
             return rc
-        fingerprint_write(neo, fp_bsl_new, "bsl_source", mode=fp_mode)
-        log_bsl.info("  bsl fingerprint сохранён (режим %s)", fp_mode)
+        fp_pending_writes.append((fp_bsl_new, "bsl_source"))
         if xml_fp_pending:
-            fingerprint_write(neo, fp_xml_new, "metadata_xml", mode=fp_mode)
-            log.info("  xml fingerprint сохранён (режим %s) — после фазы 2, "
-                     "когда слой владения уже восстановлен (FIX-27)", fp_mode)
+            fp_pending_writes.append((fp_xml_new, "metadata_xml"))
             xml_fp_pending = False
     else:
         log_bsl.info("Фаза 2 пропущена: %s", bsl_why)
@@ -573,9 +708,8 @@ def main() -> int:
                       "владения; запустите прогон заново.")
             return 4
 
-    # P2-2 (2026-10-26): частичные отпечатки после успешного полного
-    # прогона — см. _seed_partial_state.
-    _seed_partial_state(neo, src_dir, fp_strict)
+    # Release 1 / Stage 1: хвост записи в фиксированном порядке —
+    # relations_snapshot_write -> fingerprint_write -> _seed_partial_state.
 
     # PERF-12. Снимок счётчиков рёбер: обход всех рёбер платит индексация,
     # раз за прогон, а не `metadata_stats` на каждом вызове.
@@ -586,6 +720,16 @@ def main() -> int:
     except Exception as e:  # снимок — удобство, а не условие успеха
         log.warning("Снимок рёбер не обновлён (%s) — metadata_stats посчитает "
                     "их сам, дороже", e)
+
+    # FIX-27: отпечатки — после слоя владения (фаза 2 уже записана).
+    for fp_value, fp_kind in fp_pending_writes:
+        fingerprint_write(neo, fp_value, fp_kind, mode=fp_mode)
+        log.info("  %s fingerprint сохранён (режим %s) — после записи слоя "
+                 "владения (FIX-27)", fp_kind, fp_mode)
+
+    # P2-2 (2026-10-26): частичные отпечатки после успешного полного
+    # прогона — см. _seed_partial_state.
+    _seed_partial_state(neo, src_dir, fp_strict)
 
     # FIX-27. Итоговая проверка результата. Печатается ВСЕГДА, в том числе
     # когда всё сошлось: «владение на месте, без владельца 28 из 231 114» —

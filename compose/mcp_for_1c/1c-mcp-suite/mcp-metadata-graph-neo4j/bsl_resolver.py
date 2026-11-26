@@ -65,10 +65,12 @@ from __future__ import annotations
 
 import logging
 import os
+import pickle
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 from bsl_parser import (
     ParsedModule, ParsedProcedure, ParsedCall,
@@ -718,6 +720,72 @@ def build_index_from_neo4j(
     return idx
 
 
+def build_index_from_graph(
+    graph: dict,
+    modules: list[ParsedModule],
+) -> Index:
+    """
+    Release 1 / Stage 1. То же, что `build_index_from_neo4j`, но источник —
+    результат `metadata_xml.build_graph()` в памяти, а не живая Neo4j.
+
+    Нужен FULL-прогону индексатора: тяжёлый резолв считается ДО того, как
+    слой метаданных очищен и записан, поэтому в Neo4j читать ещё нечего
+    (или там вчерашний граф, который трогать нельзя).
+    Результат обязан совпадать с `build_index_from_neo4j` на том же графе
+    (см. tests/test_bsl_resolver_memory.py).
+    """
+    meta_nodes = graph.get("meta_nodes") or []
+
+    # 1. Свойства CommonModule (как properties_json в Neo4j).
+    common_module_props: dict[str, dict] = {}
+    for n in meta_nodes:
+        if n.get("kind_eng") != "CommonModule":
+            continue
+        props = n.get("properties") or {}
+        common_module_props[n["id"]] = {
+            "is_server": bool(props.get("Server", True)),
+            "is_client": bool(
+                props.get("ClientManagedApplication", False)
+                or props.get("ClientOrdinaryApplication", False)
+            ),
+        }
+
+    # 2. Метаданные тех же видов, что и в варианте из Neo4j.
+    target_kinds = set(PLURAL_TO_KIND_ENG.values())
+    short_to_full: dict[str, str] = {}
+    for n in meta_nodes:
+        if n.get("kind_eng") in target_kinds:
+            short_to_full.setdefault(n["name"], n["id"])
+
+    idx = build_index_from_modules(
+        modules,
+        metadata_objects=short_to_full,
+        common_module_props=common_module_props,
+    )
+
+    # 3. Реквизиты и табличные части объектов (HAS_ATTRIBUTE|HAS_TABULAR_SECTION
+    # от :MetadataObject). Имена — из attr_nodes / ts_nodes по id приёмника.
+    meta_ids = {n["id"] for n in meta_nodes}
+    names_by_id: dict[str, str] = {}
+    for n in graph.get("attr_nodes") or []:
+        names_by_id[n["id"]] = n["name"]
+    for n in graph.get("ts_nodes") or []:
+        names_by_id[n["id"]] = n["name"]
+    collected: dict[str, set[str]] = {}
+    for e in graph.get("edges") or []:
+        if e.get("rel") not in ("HAS_ATTRIBUTE", "HAS_TABULAR_SECTION"):
+            continue
+        src = e.get("src")
+        if src not in meta_ids:
+            continue
+        name = names_by_id.get(e.get("dst"))
+        if name:
+            collected.setdefault(src, set()).add(name.lower())
+    idx.object_attributes = {k: frozenset(v) for k, v in collected.items() if v}
+
+    return idx
+
+
 # ─── Локальный dataflow (v2 — 4.6.4) ─────────────────────────────────────
 
 
@@ -1212,6 +1280,63 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+# ─── Release 1 / Stage 1: бюджет времени и память фикс-пойнта ────────────
+
+
+class ResolveTimeout(RuntimeError):
+    """Бюджет `max_seconds` / METADATA_RESOLVE_MAX_SECONDS исчерпан на
+    итерации 1 — завершённого результата, который можно вернуть, нет."""
+
+
+def _monotonic() -> float:
+    """Единственная точка чтения часов для дедлайна (подменяется в тестах)."""
+    return time.monotonic()
+
+
+#: Как часто (в процедурах) _resolve_pass сверяется с дедлайном.
+_DEADLINE_CHECK_EVERY = 500
+
+
+def _spill_pass_result(pass_result: dict) -> Optional[str]:
+    """
+    Сбрасывает завершённый результат прохода на диск. Нужен только при
+    заданном max_seconds: итерацию k мы обязаны освободить из RAM до k+1, но
+    если k+1 не уложится в бюджет, вернуть надо именно k.
+    """
+    try:
+        fd, path = tempfile.mkstemp(
+            prefix="bsl-resolve-pass-", suffix=".pkl",
+            dir=os.environ.get("METADATA_RESOLVE_SPILL_DIR") or None)
+        with os.fdopen(fd, "wb") as fh:
+            pickle.dump(pass_result, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        return path
+    except Exception as e:  # noqa: BLE001 — спилл это страховка, не условие
+        log.warning("build_call_graph: не удалось сбросить итерацию на диск "
+                    "(%s) — при таймауте следующей итерации результата не "
+                    "будет", e)
+        return None
+
+
+def _unspill(path: Optional[str]) -> Optional[dict]:
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            return pickle.load(fh)
+    except Exception as e:  # noqa: BLE001
+        log.warning("build_call_graph: не удалось прочитать сброшенную "
+                    "итерацию (%s)", e)
+        return None
+
+
+def _drop_spill(path: Optional[str]) -> None:
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def _merge_type_fact(
     registry: dict[str, TypeRef],
     key: str,
@@ -1286,6 +1411,8 @@ def build_call_graph(
     index: Index,
     max_iterations: Optional[int] = None,
     min_gain_pct: Optional[float] = None,
+    max_seconds: Optional[float] = None,
+    on_iteration_start: Optional[Callable[[int, Optional[dict]], None]] = None,
 ) -> dict:
     """
     Собирает полный code_graph (формат write_code_graph).
@@ -1304,6 +1431,17 @@ def build_call_graph(
     Внутри _resolve_pass — те же 6 этапов, что в 4.6.2 (CallSite-резолв,
     OPERATES_ON ×2, manager-call), плюс сбор фактов для inter-procedural.
 
+    Release 1 / Stage 1:
+      • Результат итерации k сбрасывается (`pass_result = None`) ДО входа в
+        итерацию k+1 — структуры двух итераций не сосуществуют в RAM.
+        `on_iteration_start(iteration, pass_result)` вызывается ровно перед
+        `_resolve_pass`; на итерации >= 2 `pass_result` там всегда None.
+      • `max_seconds` (или METADATA_RESOLVE_MAX_SECONDS; <=0/пусто — без
+        лимита): дедлайн сверяется внутри `_resolve_pass`. Если он вышел на
+        итерации >= 2, возвращается результат последней завершённой
+        итерации (он при этом сбрасывается на диск, чтобы не держать два
+        прохода в RAM); на итерации 1 — `ResolveTimeout`.
+
     Возвращает dict с module_nodes / callable_nodes / parameter_nodes /
     callsite_nodes / type_nodes / edges / stats.
     """
@@ -1319,6 +1457,10 @@ def build_call_graph(
                                   FIXPOINT_MIN_GAIN_PCT)
     max_iterations = max(1, max_iterations)
     min_gain_pct = max(0.0, min_gain_pct)
+    if max_seconds is None:
+        max_seconds = _env_float("METADATA_RESOLVE_MAX_SECONDS", 0.0)
+    if max_seconds is not None and max_seconds <= 0:
+        max_seconds = None
 
     module_nodes: list[dict] = []
     callable_nodes: list[dict] = []
@@ -1452,92 +1594,138 @@ def build_call_graph(
     param_types: dict[str, TypeRef] = {}    # param_id → TypeRef (накопительный)
     return_types: dict[str, TypeRef] = {}   # callable_id → TypeRef (накопительный)
 
-    pass_result: dict = {}
+    pass_result: Optional[dict] = None
     iteration = 0
     prev_resolved = 0
     prev_callsites = 0
     stop_reason = ""
-    while True:
-        iteration += 1
-        _t_iter = time.monotonic()
+    timed_out = False
+    spill_path: Optional[str] = None
+    deadline = (_monotonic() + max_seconds) if max_seconds is not None else None
+    try:
+        while True:
+            iteration += 1
+            _t_iter = time.monotonic()
 
-        # PERF-5: прогресс внутри одного прохода — по процедурам. Один проход
-        # на боевой конфигурации это 230 тысяч процедур и 723 тысячи
-        # callsite'ов, и таких проходов до MAX_ITERATIONS штук.
-        iter_prog = ProgressLogger(
-            log, f"резолв, итерация {iteration}", total=n_procs_total,
-            every_sec=20.0, unit="проц",
-        )
-        pass_result = _resolve_pass(
-            modules, index, params_by_callable,
-            param_types, return_types,
-            progress=iter_prog,
-        )
-
-        # Монотонно вливаем свежие факты в реестры.
-        changed = False
-        n_new_param = 0
-        n_new_return = 0
-        for param_id, t in pass_result["param_facts"]:
-            if _merge_type_fact(param_types, param_id, t):
-                changed = True
-                n_new_param += 1
-        for callable_id, t in pass_result["return_facts"]:
-            if _merge_type_fact(return_types, callable_id, t):
-                changed = True
-                n_new_return += 1
-
-        # PERF-7: прирост РЕЗУЛЬТАТА за эту итерацию. Именно он решает,
-        # стоит ли идти дальше, — рост реестров типов сам по себе не решает
-        # ничего (см. комментарий к FIXPOINT_MIN_GAIN_PCT).
-        cur_resolved  = pass_result["stats_resolved"]
-        cur_callsites = len(pass_result["callsite_nodes"])
-        gain_resolved  = abs(cur_resolved - prev_resolved) if iteration > 1 else cur_resolved
-        gain_callsites = abs(cur_callsites - prev_callsites) if iteration > 1 else cur_callsites
-        pct_resolved  = 100.0 * gain_resolved / cur_resolved if cur_resolved else 0.0
-        pct_callsites = 100.0 * gain_callsites / cur_callsites if cur_callsites else 0.0
-        prev_resolved, prev_callsites = cur_resolved, cur_callsites
-
-        log.info(
-            "build_call_graph: итерация %d/%d за %s — callsites %d "
-            "(resolved %d, unresolved %d); прирост: resolved %+d (%.3f%%), "
-            "callsites %d (%.2f%%); новых типов: параметров %d, возвратов %d; "
-            "реестры: param_types %d, return_types %d",
-            iteration, max_iterations, human_sec(time.monotonic() - _t_iter),
-            cur_callsites,
-            cur_resolved, pass_result["stats_unresolved"],
-            gain_resolved, pct_resolved, gain_callsites, pct_callsites,
-            n_new_param, n_new_return, len(param_types), len(return_types),
-        )
-
-        if not changed:
-            stop_reason = "реестры типов стабилизировались (естественный фикс-пойнт)"
-            break
-
-        # Ранний останов. Первую итерацию не проверяем: сравнивать не с чем,
-        # и её результат — это почти весь результат вообще.
-        if iteration > 1 and pct_resolved < min_gain_pct and pct_callsites < min_gain_pct:
-            stop_reason = (
-                f"прирост ниже порога {min_gain_pct:.2f}% "
-                f"(resolved {pct_resolved:.3f}%, callsites {pct_callsites:.2f}%) — "
-                f"дальнейшие итерации не окупаются"
+            # PERF-5: прогресс внутри одного прохода — по процедурам. Один проход
+            # на боевой конфигурации это 230 тысяч процедур и 723 тысячи
+            # callsite'ов, и таких проходов до MAX_ITERATIONS штук.
+            iter_prog = ProgressLogger(
+                log, f"резолв, итерация {iteration}", total=n_procs_total,
+                every_sec=20.0, unit="проц",
             )
-            break
+            # Release 1 / Stage 1: точка наблюдения. К этому моменту результат
+            # предыдущей итерации уже сброшен (см. конец тела цикла).
+            if on_iteration_start is not None:
+                on_iteration_start(iteration, pass_result)
+            # `deadline` передаём только когда он задан: так подменённые
+            # в тестах _resolve_pass со старой сигнатурой продолжают жить.
+            pass_kwargs = {"deadline": deadline} if deadline is not None else {}
+            try:
+                pass_result = _resolve_pass(
+                    modules, index, params_by_callable,
+                    param_types, return_types,
+                    progress=iter_prog,
+                    **pass_kwargs,
+                )
+            except ResolveTimeout:
+                if iteration == 1:
+                    raise
+                # Исключение отпускаем до работы с диском: traceback держит
+                # кадр _resolve_pass с его частичными списками.
+                timed_out = True
+            if timed_out:
+                iteration -= 1  # незавершённая итерация не считается
+                pass_result = _unspill(spill_path)
+                if pass_result is None:
+                    raise ResolveTimeout(
+                        f"max_seconds={max_seconds} исчерпан на итерации "
+                        f"{iteration + 1}, а результат итерации {iteration} "
+                        f"восстановить не удалось")
+                stop_reason = (
+                    f"исчерпан max_seconds={max_seconds} внутри итерации "
+                    f"{iteration + 1} — возвращён результат итерации {iteration}")
+                log.warning("build_call_graph: %s", stop_reason)
+                break
+            # Спилл предыдущей итерации больше не нужен — эта завершилась.
+            _drop_spill(spill_path)
+            spill_path = None
 
-        if iteration == max_iterations - 1:
-            log.warning(
-                "build_call_graph: следующая итерация последняя "
-                "(METADATA_MAX_ITERATIONS=%d), а прирост ещё выше порога. "
-                "Если остановка произойдёт по пределу — вывод типов недонасыщен.",
-                max_iterations,
+            # Монотонно вливаем свежие факты в реестры.
+            changed = False
+            n_new_param = 0
+            n_new_return = 0
+            for param_id, t in pass_result["param_facts"]:
+                if _merge_type_fact(param_types, param_id, t):
+                    changed = True
+                    n_new_param += 1
+            for callable_id, t in pass_result["return_facts"]:
+                if _merge_type_fact(return_types, callable_id, t):
+                    changed = True
+                    n_new_return += 1
+
+            # PERF-7: прирост РЕЗУЛЬТАТА за эту итерацию. Именно он решает,
+            # стоит ли идти дальше, — рост реестров типов сам по себе не решает
+            # ничего (см. комментарий к FIXPOINT_MIN_GAIN_PCT).
+            cur_resolved  = pass_result["stats_resolved"]
+            cur_callsites = len(pass_result["callsite_nodes"])
+            gain_resolved  = abs(cur_resolved - prev_resolved) if iteration > 1 else cur_resolved
+            gain_callsites = abs(cur_callsites - prev_callsites) if iteration > 1 else cur_callsites
+            pct_resolved  = 100.0 * gain_resolved / cur_resolved if cur_resolved else 0.0
+            pct_callsites = 100.0 * gain_callsites / cur_callsites if cur_callsites else 0.0
+            prev_resolved, prev_callsites = cur_resolved, cur_callsites
+
+            log.info(
+                "build_call_graph: итерация %d/%d за %s — callsites %d "
+                "(resolved %d, unresolved %d); прирост: resolved %+d (%.3f%%), "
+                "callsites %d (%.2f%%); новых типов: параметров %d, возвратов %d; "
+                "реестры: param_types %d, return_types %d",
+                iteration, max_iterations, human_sec(time.monotonic() - _t_iter),
+                cur_callsites,
+                cur_resolved, pass_result["stats_unresolved"],
+                gain_resolved, pct_resolved, gain_callsites, pct_callsites,
+                n_new_param, n_new_return, len(param_types), len(return_types),
             )
-        if iteration >= max_iterations:
-            stop_reason = f"достигнут предел METADATA_MAX_ITERATIONS={max_iterations}"
-            log.warning("build_call_graph: фикс-пойнт остановлен по пределу "
-                        "METADATA_MAX_ITERATIONS=%d (прирост ещё был выше порога "
-                        "%.2f%% — возможна недонасыщенность)",
-                        max_iterations, min_gain_pct)
-            break
+
+            if not changed:
+                stop_reason = "реестры типов стабилизировались (естественный фикс-пойнт)"
+                break
+
+            # Ранний останов. Первую итерацию не проверяем: сравнивать не с чем,
+            # и её результат — это почти весь результат вообще.
+            if iteration > 1 and pct_resolved < min_gain_pct and pct_callsites < min_gain_pct:
+                stop_reason = (
+                    f"прирост ниже порога {min_gain_pct:.2f}% "
+                    f"(resolved {pct_resolved:.3f}%, callsites {pct_callsites:.2f}%) — "
+                    f"дальнейшие итерации не окупаются"
+                )
+                break
+
+            if iteration == max_iterations - 1:
+                log.warning(
+                    "build_call_graph: следующая итерация последняя "
+                    "(METADATA_MAX_ITERATIONS=%d), а прирост ещё выше порога. "
+                    "Если остановка произойдёт по пределу — вывод типов недонасыщен.",
+                    max_iterations,
+                )
+            if iteration >= max_iterations:
+                stop_reason = f"достигнут предел METADATA_MAX_ITERATIONS={max_iterations}"
+                log.warning("build_call_graph: фикс-пойнт остановлен по пределу "
+                            "METADATA_MAX_ITERATIONS=%d (прирост ещё был выше порога "
+                            "%.2f%% — возможна недонасыщенность)",
+                            max_iterations, min_gain_pct)
+                break
+
+            # Release 1 / Stage 1 (E2/E6): итерация k+1 стартует с пустыми руками.
+            # Факты уже влиты в реестры выше, результат k больше не нужен —
+            # иначе 781 тыс. callsite + ~2 млн рёбер лежат в RAM дважды, и WSL2
+            # уходит в swap на ~55% итерации 2. С дедлайном результат сначала
+            # уезжает на диск (на случай таймаута итерации k+1).
+            if deadline is not None:
+                spill_path = _spill_pass_result(pass_result)
+            pass_result = None
+    finally:
+        _drop_spill(spill_path)
 
     # ─── 4. Финал: :Type-узлы + :INFERRED_TYPE-рёбра (этап D) ────────
     # Из выведенных param_types строим :Type-узлы (переиспользуя формат id
@@ -1608,6 +1796,9 @@ def build_call_graph(
         # metadata_stats отдаёт её наружу, и «почему итераций всего три»
         # можно спросить у графа, не поднимая логи прогона.
         "fixpoint_stop_reason": stop_reason,
+        # Release 1 / Stage 1: True — следующая итерация не уложилась в
+        # max_seconds, и возвращён результат последней завершённой.
+        "resolve_timed_out": timed_out,
     }
 
     log.info("build_call_graph: готово за %s — итераций %d, рёбер %d, "
@@ -1633,6 +1824,7 @@ def _resolve_pass(
     param_types: dict[str, TypeRef],
     return_types: dict[str, TypeRef],
     progress=None,
+    deadline: Optional[float] = None,
 ) -> dict:
     """
     Один полный проход резолва (внутренность фикс-пойнта).
@@ -1663,8 +1855,21 @@ def _resolve_pass(
     param_facts: list[tuple[str, TypeRef]] = []
     return_facts: list[tuple[str, TypeRef]] = []
 
+    procs_seen = 0
     for m in modules:
         for proc in m.procedures:
+            # Release 1 / Stage 1: дедлайн внутри прохода, а не между
+            # итерациями — одна итерация на боевой конфигурации это час+.
+            if deadline is not None:
+                procs_seen += 1
+                if (procs_seen % _DEADLINE_CHECK_EVERY == 0
+                        and _monotonic() >= deadline):
+                    log.warning(
+                        "_resolve_pass: дедлайн max_seconds, обработано "
+                        "%d процедур, callsite'ов %d — проход прерван",
+                        procs_seen - 1, len(callsite_nodes))
+                    raise ResolveTimeout(
+                        "бюджет max_seconds исчерпан внутри прохода резолва")
             caller_id = f"{m.module_id}.{proc.name}"
             # Локальный dataflow v2 — с inter-procedural контекстом.
             local_vars = infer_local_types(
