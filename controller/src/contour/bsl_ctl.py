@@ -10,8 +10,18 @@ from contour.dockerutil import DockerRunner, SubprocessRunner
 from contour.runtime_policy import DEFAULT_RUNTIME_POLICY
 
 _BUSY = frozenset(
-    {"indexing", "reindexing", "initial_indexing", "stopping_workers", "error"}
+    {
+        "indexing",
+        "reindexing",
+        "reindexing_batch",
+        "initial_indexing",
+        "stopping_workers",
+        "not_started",
+        "error",
+    }
 )
+
+CODE_INDEX_HOME = "/data/code-index-home"
 
 
 def _parse_json_object(text: str) -> dict[str, Any]:
@@ -92,6 +102,90 @@ def idle_bsl(
         if st is not None and st != "ready":
             return False
     return True
+
+
+def bsl_status(
+    container: str,
+    *,
+    runner: DockerRunner | None = None,
+) -> dict[str, Any]:
+    """``bsl-indexer daemon status --json`` parsed; raises on exec/parse failure."""
+    docker = runner if runner is not None else SubprocessRunner()
+    result = docker.run(
+        ["docker", "exec", container, "bsl-indexer", "daemon", "status", "--json"],
+        timeout=DEFAULT_RUNTIME_POLICY.docker_command_timeout_seconds,
+    )
+    return _parse_json_object((result.stdout or "") + (result.stderr or ""))
+
+
+def _same_path(left: object, right: str) -> bool:
+    return str(left or "").rstrip("/") == str(right or "").rstrip("/")
+
+
+def bsl_path_state(
+    container: str,
+    path: str = "/repos/SRC",
+    *,
+    runner: DockerRunner | None = None,
+) -> tuple[str, str | None]:
+    """State of one watched path: ready | busy | error | unwatched | unreachable.
+
+    ``error`` is reported separately from ``busy`` so callers can fail fast.
+    ``detail`` carries the daemon's own message when there is one.
+    """
+    try:
+        data = bsl_status(container, runner=runner)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        return "unreachable", f"{type(exc).__name__}: {exc}"
+    except RuntimeError as exc:
+        return "unreachable", str(exc)
+    if data.get("status") != "running":
+        return "unreachable", f"daemon status={data.get('status')!r}"
+    paths = data.get("paths")
+    if not isinstance(paths, list):
+        return "unwatched", "daemon status has no paths list"
+    for item in paths:
+        if not isinstance(item, dict) or not _same_path(item.get("path"), path):
+            continue
+        st = item.get("status")
+        if st == "ready":
+            return "ready", None
+        if st == "error":
+            detail = (
+                item.get("error")
+                or item.get("message")
+                or item.get("detail")
+                or json.dumps(item, ensure_ascii=False, sort_keys=True)
+            )
+            return "error", str(detail)
+        return "busy", str(st)
+    return "unwatched", f"{path} is not in daemon paths"
+
+
+def bsl_stats(
+    container: str,
+    path: str = "/repos/SRC",
+    *,
+    runner: DockerRunner | None = None,
+) -> dict[str, Any]:
+    """``bsl-indexer stats --path <path> --json`` parsed (``total_files`` etc.)."""
+    docker = runner if runner is not None else SubprocessRunner()
+    result = docker.run(
+        [
+            "docker",
+            "exec",
+            "-e",
+            f"CODE_INDEX_HOME={CODE_INDEX_HOME}",
+            container,
+            "bsl-indexer",
+            "stats",
+            "--path",
+            path,
+            "--json",
+        ],
+        timeout=DEFAULT_RUNTIME_POLICY.docker_command_timeout_seconds,
+    )
+    return _parse_json_object((result.stdout or "") + (result.stderr or ""))
 
 
 def reload_bsl(

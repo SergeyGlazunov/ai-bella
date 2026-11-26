@@ -173,10 +173,12 @@ def test_new_revision_waits_for_unfinished_writer(tmp_path: Path):
     # Directly: OPL busy blocks itself.
     opl = cfg.databases["klon_opl"]
     conn = init_db(str(tmp_path / "state.db"))
+    # A container-backed writer job (graph one-shot). bsl_index no longer owns a
+    # process: the daemon is the writer, so an open bsl_index row is reaped.
     _insert_run_job(
         conn,
         database="klon_opl",
-        stage="bsl_index",
+        stage="graph",
         status="running",
         container_id="cid-opl",
         exec_id=None,

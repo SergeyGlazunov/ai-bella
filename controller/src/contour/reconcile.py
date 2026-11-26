@@ -952,6 +952,22 @@ def _reap_unfinished_rows(
         job_db = str(row["database"] or "ubd")
         cid = row["container_id"] or ""
         exec_id = row["exec_id"] or ""
+        if not exec_id and str(row["stage"] or "") == "bsl_index":
+            # Daemon-only writer: the wait is a Contour-side poll, not a process
+            # in the permanent BSL container. A row still open here means the
+            # orchestrator died mid-wait (we hold the global lock, so nobody
+            # else is waiting). Never treat the always-running daemon container
+            # as a busy writer.
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                """
+                UPDATE jobs SET status = 'failed', finished_at = ?, exit_code = NULL
+                WHERE id = ?
+                """,
+                (now, row["id"]),
+            )
+            conn.commit()
+            continue
         if exec_id:
             if not cid:
                 exc = WriterStateUnknown(

@@ -1,28 +1,38 @@
+"""BSL code-index layer: the ``bsl-indexer`` daemon is the sole ``index.db`` writer.
+
+Contour no longer runs ``docker exec bsl-indexer index|clean``: a second writer
+raced the daemon watcher (TOCTOU between the ``ready`` poll and the watcher
+waking after ``debounce_ms``) and produced ``database is locked``. The daemon
+indexes changes and removes vanished files natively; Contour only *waits* for it
+(``daemon status --json`` + ``stats``) and records the wait as a ``bsl_index``
+job so failures keep a diagnostic log.
+"""
+
 from __future__ import annotations
 
 import json
-import shlex
 import sqlite3
 import time
-import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
 from contour import dockerutil
-from contour.bsl_ctl import idle_bsl
+from contour.bsl_ctl import CODE_INDEX_HOME, bsl_path_state, bsl_stats, bsl_status
 from contour.db import get_meta, set_meta
-from contour.dockerutil import (
-    DockerRunner,
-    SubprocessRunner,
-    create_exec,
-    start_exec,
-    wait_exec,
-)
+from contour.dockerutil import DockerRunner, SubprocessRunner
 from contour.index_graph import _log_directory, _logs_dir_from_cfg
-from contour.runtime_policy import DEFAULT_RUNTIME_POLICY, WriteWindowClosed, WriterStillAlive
+from contour.runtime_policy import DEFAULT_RUNTIME_POLICY, WriterStillAlive
 
-CODE_INDEX_HOME = "/data/code-index-home"
 SRC_PATH = "/repos/SRC"
+DAEMON_LOG_PATH = f"{CODE_INDEX_HOME}/daemon.log"
+DAEMON_LOG_TAIL_LINES = 200
+
+# Must exceed debounce_ms (1500) + batch_ms (2000) of the daemon watcher so a
+# freshly activated tree is picked up before the first "ready" can be trusted.
+DEFAULT_SETTLE_SECONDS = 5.0
+DEFAULT_IDLE_POLL_SECONDS = 5.0
+DEFAULT_STABLE_READY_POLLS = 2
 
 
 def _runner(runner: DockerRunner | None) -> DockerRunner:
@@ -126,156 +136,104 @@ def _capture_live_identity(
     return storage, image
 
 
-def _insert_exec_job(
+def _insert_bsl_job(
     conn: sqlite3.Connection,
     run_id: int,
-    stage: str,
     container_id: str,
-    exec_id: str,
     *,
     database: str,
 ) -> int:
+    """``bsl_index`` job row: the daemon is the writer, there is no exec to track."""
     now = datetime.now(timezone.utc).isoformat()
     cur = conn.execute(
         """
         INSERT INTO jobs (
           database, run_id, stage, status, container_id, exec_id, started_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, 'bsl_index', 'running', ?, NULL, ?)
         """,
-        (database, run_id, stage, "created", container_id, exec_id, now),
+        (database, run_id, container_id, now),
     )
     conn.commit()
     return int(cur.lastrowid)
 
 
-def _mark_exec_running(conn: sqlite3.Connection, job_id: int) -> None:
-    now = datetime.now(timezone.utc).isoformat()
-    conn.execute(
-        """
-        UPDATE jobs SET status = ?, started_at = ? WHERE id = ?
-        """,
-        ("running", now, job_id),
-    )
-    conn.commit()
-
-
-def _finish_exec_job(
+def _finish_bsl_job(
     conn: sqlite3.Connection,
     job_id: int,
-    exit_code: int,
     *,
+    ok: bool,
     log_path: str | None = None,
 ) -> None:
     now = datetime.now(timezone.utc).isoformat()
-    status = "ok" if exit_code == 0 else "failed"
     conn.execute(
         """
         UPDATE jobs
         SET exit_code = ?, status = ?, finished_at = ?, log_path = ?
         WHERE id = ?
         """,
-        (exit_code, status, now, log_path, job_id),
+        (0 if ok else 1, "ok" if ok else "failed", now, log_path, job_id),
     )
     conn.commit()
 
 
-def _logged_bsl_cmd(args: list[str], container_log: str) -> list[str]:
-    """Wrap bsl-indexer so stdout/stderr land in a container file for docker cp."""
-    body = " ".join(shlex.quote(part) for part in ["bsl-indexer", *args])
-    logq = shlex.quote(container_log)
-    return ["sh", "-c", f"{body} >{logq} 2>&1; exit $?"]
-
-
-def _copy_bsl_exec_log(
-    docker: DockerRunner,
-    container: str,
-    container_log: str,
-    *,
-    cfg,
-) -> str | None:
-    """Copy tee'd exec log from the BSL container onto the host logs path."""
-    host_dir = _log_directory(_logs_dir_from_cfg(cfg))
-    host_path = host_dir / Path(container_log).name
+def _daemon_log_tail(container: str, docker: DockerRunner) -> str:
     try:
-        docker.run(
-            ["docker", "cp", f"{container}:{container_log}", str(host_path)],
+        result = docker.run(
+            [
+                "docker",
+                "exec",
+                container,
+                "tail",
+                "-n",
+                str(DAEMON_LOG_TAIL_LINES),
+                DAEMON_LOG_PATH,
+            ],
             timeout=DEFAULT_RUNTIME_POLICY.docker_command_timeout_seconds,
         )
-    except Exception:
-        return None
+    except Exception as exc:
+        return f"(daemon.log unavailable: {exc})"
+    return (result.stdout or "") + (result.stderr or "")
+
+
+def _write_diagnostics(
+    cfg,
+    docker: DockerRunner,
+    container: str,
+    *,
+    job_id: int,
+    reason: str,
+    last_state: tuple[str, str | None],
+    stats: dict | None,
+) -> str | None:
+    """Daemon status JSON + stats + daemon.log tail on the host logs path."""
     try:
-        if host_path.is_file() and host_path.stat().st_size >= 0:
-            return str(host_path)
+        status: object = bsl_status(container, runner=docker)
+    except Exception as exc:
+        status = f"(daemon status unavailable: {exc})"
+    body = "\n".join(
+        [
+            f"bsl_index failed: {reason}",
+            f"last path state: {last_state[0]} ({last_state[1]})",
+            "--- daemon status --json ---",
+            json.dumps(status, ensure_ascii=False, indent=2, sort_keys=True)
+            if isinstance(status, dict)
+            else str(status),
+            "--- stats --json ---",
+            json.dumps(stats, ensure_ascii=False, sort_keys=True)
+            if stats is not None
+            else "(not collected)",
+            f"--- tail -n {DAEMON_LOG_TAIL_LINES} {DAEMON_LOG_PATH} ---",
+            _daemon_log_tail(container, docker),
+            "",
+        ]
+    )
+    try:
+        directory = _log_directory(_logs_dir_from_cfg(cfg))
+        path = directory / f"contour-bsl-index-{job_id}.log"
+        path.write_text(body, encoding="utf-8")
+        return str(path)
     except OSError:
         return None
-    return None
-
-
-def wait_bsl_idle_for_write(
-    container: str,
-    docker: DockerRunner,
-    *,
-    may_write=None,
-    poll_seconds: float = 2.0,
-    timeout: float | None = None,
-) -> None:
-    """Block until daemon workers are idle (no concurrent index.lock writer)."""
-    budget = (
-        float(timeout)
-        if timeout is not None
-        else float(DEFAULT_RUNTIME_POLICY.writer_max_observe_seconds)
-    )
-    deadline = time.monotonic() + budget
-    while True:
-        if idle_bsl(container, runner=docker):
-            return
-        if may_write is not None:
-            decision = may_write()
-            if decision != "ok":
-                raise WriteWindowClosed(str(decision))
-        if time.monotonic() >= deadline:
-            raise WriterStillAlive(
-                f"bsl not idle before index on {container} ({budget:.0f}s)"
-            )
-        time.sleep(max(0.0, float(poll_seconds)))
-
-
-def _run_exec(
-    cfg,
-    conn: sqlite3.Connection,
-    run_id: int,
-    stage: str,
-    args: list[str],
-    docker: DockerRunner,
-    *,
-    observe_cap: float | None = None,
-    on_observe=None,
-) -> None:
-    """Create exec → INSERT job → start → wait (R04: no race on ExecIDs)."""
-    container = cfg.services.bsl_container
-    env = [f"CODE_INDEX_HOME={CODE_INDEX_HOME}"]
-    container_log = f"{CODE_INDEX_HOME}/contour-{stage}-{uuid.uuid4().hex[:12]}.log"
-    cmd = _logged_bsl_cmd(args, container_log)
-    exec_id = create_exec(container, cmd, env=env, runner=docker)
-    database = _database_for_run(cfg, conn, run_id)
-    job_id = _insert_exec_job(
-        conn, run_id, stage, container, exec_id, database=database
-    )
-    start_exec(exec_id, detach=True, runner=docker)
-    _mark_exec_running(conn, job_id)
-    exit_code = wait_exec(
-        container,
-        exec_id,
-        runner=docker,
-        observe_cap=observe_cap,
-        on_observe=on_observe,
-    )
-    log_path = _copy_bsl_exec_log(
-        docker, container, container_log, cfg=cfg
-    )
-    _finish_exec_job(conn, job_id, exit_code, log_path=log_path)
-    if exit_code != 0:
-        raise RuntimeError(f"{stage} failed with exit {exit_code}")
 
 
 def _run_revision(conn: sqlite3.Connection, run_id: int) -> str | None:
@@ -370,6 +328,29 @@ def should_resume_bsl_stages(
     return True
 
 
+def _files_in_stats(stats: dict) -> int:
+    """File count from ``stats --json`` (``total_files``; ``files`` also accepted)."""
+    for key in ("total_files", "files"):
+        value = stats.get(key)
+        if isinstance(value, bool):
+            continue
+        try:
+            if value is not None:
+                return int(value)
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+def _call_observe(on_observe) -> None:
+    if on_observe is None:
+        return
+    try:
+        on_observe()
+    except Exception:
+        pass
+
+
 def index_bsl(
     cfg,
     conn: sqlite3.Connection,
@@ -380,11 +361,23 @@ def index_bsl(
     resume: bool | None = None,
     observe_cap: float | None = None,
     on_observe=None,
-    idle_poll_seconds: float = 2.0,
+    idle_poll_seconds: float = DEFAULT_IDLE_POLL_SECONDS,
+    settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+    stable_ready_polls: int = DEFAULT_STABLE_READY_POLLS,
+    mount_check: Callable[[], object] | None = None,
 ) -> None:
+    """Wait for the BSL daemon (sole writer) to finish indexing ``/repos/SRC``.
+
+    Records a ``bsl_index`` job (running → ok/failed). Fails fast on daemon
+    ``error`` / unwatched path / empty stats, with the daemon status JSON and
+    ``daemon.log`` tail saved to ``runtime.logs_path``. On ``observe_cap``
+    exhaustion raises ``WriterStillAlive`` with the same diagnostics.
+    """
+    del may_write  # window gates *starting* work; the daemon is already running
     docker = _runner(runner)
     database = _database_for_run(cfg, conn, run_id)
     revision = _run_revision(conn, run_id)
+    container = cfg.services.bsl_container
     if resume is None:
         resume = bool(
             revision
@@ -394,63 +387,107 @@ def index_bsl(
         )
     attempt = _read_bsl_attempt(conn, database) if resume else None
     job_floor = attempt[3] if attempt is not None else -1
-
-    def stage_ok(stage: str) -> bool:
-        return bool(
-            resume
-            and revision is not None
-            and attempt is not None
-            and _stage_succeeded_for_attempt(
-                conn, database, stage, revision, job_floor
-            )
+    if (
+        resume
+        and revision is not None
+        and attempt is not None
+        and _stage_succeeded_for_attempt(
+            conn, database, "bsl_index", revision, job_floor
         )
+    ):
+        return
 
-    run_index = not stage_ok("bsl_index")
-    if run_index:
-        # Avoid racing the daemon watcher (index.lock) after activate/remount.
-        wait_bsl_idle_for_write(
-            cfg.services.bsl_container,
+    if mount_check is not None:
+        # Watcher must see the current tree, otherwise "ready" is meaningless.
+        mount_check()
+    # Record attempt identity before waiting when the revision is known (v2).
+    if revision is not None:
+        live_storage, live_image = _capture_live_identity(cfg, docker)
+        _record_bsl_attempt(conn, database, revision, live_storage, live_image)
+
+    job_id = _insert_bsl_job(conn, run_id, container, database=database)
+    budget = (
+        float(observe_cap)
+        if observe_cap is not None
+        else float(DEFAULT_RUNTIME_POLICY.writer_max_observe_seconds)
+    )
+    last_state: tuple[str, str | None] = ("unknown", None)
+    stats: dict | None = None
+
+    def fail(exc: BaseException, reason: str) -> None:
+        log_path = _write_diagnostics(
+            cfg,
             docker,
-            may_write=may_write,
-            poll_seconds=idle_poll_seconds,
-            timeout=observe_cap,
+            container,
+            job_id=job_id,
+            reason=reason,
+            last_state=last_state,
+            stats=stats,
         )
-        # Record attempt identity before the writer when revision is known
-        # (v2). Legacy callers without target_revision still run index once.
-        if revision is not None:
-            live_storage, live_image = _capture_live_identity(cfg, docker)
-            _record_bsl_attempt(
-                conn, database, revision, live_storage, live_image
-            )
-        _run_exec(
-            cfg, conn, run_id, "bsl_index", ["index", "--path", SRC_PATH], docker,
-            observe_cap=observe_cap, on_observe=on_observe,
-        )
-    if may_write is not None:
-        decision = may_write()
-        if decision != "ok":
-            from contour.runtime_policy import WriteWindowClosed
+        _finish_bsl_job(conn, job_id, ok=False, log_path=log_path)
+        exc._bsl_job_closed = True  # type: ignore[attr-defined]
+        raise exc
 
-            raise WriteWindowClosed(str(decision))
-    # Clean: attempt-scoped latest status (not historical jobs from other volumes).
-    if revision is None:
-        _run_exec(
-            cfg, conn, run_id, "bsl_clean", ["clean", "--path", SRC_PATH], docker,
-            observe_cap=observe_cap, on_observe=on_observe,
-        )
-    else:
-        recorded = _read_bsl_attempt(conn, database)
-        floor = recorded[3] if recorded is not None else -1
-        if recorded is None or not _stage_succeeded_for_attempt(
-            conn, database, "bsl_clean", revision, floor
-        ):
-            _run_exec(
-                cfg,
-                conn,
-                run_id,
-                "bsl_clean",
-                ["clean", "--path", SRC_PATH],
-                docker,
-                observe_cap=observe_cap,
-                on_observe=on_observe,
+    try:
+        started = time.monotonic()
+        if settle_seconds > 0:
+            time.sleep(float(settle_seconds))
+        required = max(1, int(stable_ready_polls))
+        stable = 0
+        while True:
+            _call_observe(on_observe)
+            last_state = bsl_path_state(container, SRC_PATH, runner=docker)
+            state, detail = last_state
+            if state == "unwatched":
+                fail(
+                    RuntimeError("bsl daemon is not watching /repos/SRC"),
+                    f"unwatched: {detail}",
+                )
+            if state == "error":
+                fail(
+                    RuntimeError(
+                        f"bsl daemon reported error for /repos/SRC: {detail}"
+                    ),
+                    f"daemon error: {detail}",
+                )
+            if state == "ready":
+                stable += 1
+                if stable >= required:
+                    break
+            else:
+                # busy / unreachable: the daemon is still (re)indexing a batch.
+                stable = 0
+            if time.monotonic() - started >= budget:
+                fail(
+                    WriterStillAlive(
+                        f"bsl daemon on {container} not ready after "
+                        f"{budget:.0f}s (last state: {state})"
+                    ),
+                    f"observation budget exceeded ({budget:.0f}s), "
+                    f"last state {state}",
+                )
+            time.sleep(max(0.0, float(idle_poll_seconds)))
+
+        stats = bsl_stats(container, SRC_PATH, runner=docker)
+        if _files_in_stats(stats) <= 0:
+            fail(
+                RuntimeError("bsl index empty after daemon sync"),
+                "stats reported no files",
             )
+    except Exception as exc:
+        if getattr(exc, "_bsl_job_closed", False):
+            raise
+        # Unexpected docker/JSON failures still close the job with diagnostics.
+        log_path = _write_diagnostics(
+            cfg,
+            docker,
+            container,
+            job_id=job_id,
+            reason=f"{type(exc).__name__}: {exc}",
+            last_state=last_state,
+            stats=stats,
+        )
+        _finish_bsl_job(conn, job_id, ok=False, log_path=log_path)
+        raise
+
+    _finish_bsl_job(conn, job_id, ok=True)

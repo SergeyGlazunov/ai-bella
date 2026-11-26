@@ -113,7 +113,8 @@ def test_skipped_required_layer_raises(tmp_path: Path):
         )
 
 
-def test_jobs_record_database_and_revision_before_start(tmp_path: Path):
+def test_jobs_record_database_and_revision_before_start(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("contour.index_bsl.time.sleep", lambda _s: None)
     cfg = load_config(EXAMPLE)
     assert cfg.databases is not None
     database = cfg.databases["ubd"]
@@ -125,21 +126,28 @@ def test_jobs_record_database_and_revision_before_start(tmp_path: Path):
     conn.commit()
     run_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
 
-    runner = FakeDockerRunner(conn=conn)
+    from contour.remount_bsl import published_workspace
+    from contour.sources import published_path_for
+
+    runner = FakeDockerRunner(
+        conn=conn,
+        mount_root=str(published_workspace(database, published_path_for(database))),
+    )
     result = run_bsl_layer(
         database,
         revision="abc123",
         run_id=run_id,
         conn=conn,
         runner=runner,
+        observe_cap=60.0,
     )
     assert isinstance(result, LayerResult)
     assert result.layer == "code_index"
     assert result.revision == "abc123"
 
-    # Before any start_exec the job row must already name database + join to revision.
-    for exec_id, job_exec in runner.job_id_at_exec_start.items():
-        assert job_exec == exec_id
+    # The daemon is the only writer: no exec index/clean, one bsl_index job
+    # that already names its database and joins to the revision.
+    assert not any(c and c[0] == "create_exec" for c in runner.calls)
     rows = conn.execute(
         """
         SELECT j.database AS job_db, j.status, r.target_revision

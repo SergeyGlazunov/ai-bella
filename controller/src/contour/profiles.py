@@ -42,6 +42,27 @@ def profile_from_config(config: DatabaseConfig) -> DatabaseProfile:
     return DatabaseProfile(name=config.name, required_layers=ordered)
 
 
+def _bsl_mount_check(
+    database: DatabaseConfig, runner: DockerRunner | None
+) -> Callable[[], object] | None:
+    """Assert ``/repos/SRC`` is the published tree before trusting the watcher."""
+    if getattr(database, "source", None) is None:
+        return None
+    from contour.dockerutil import SubprocessRunner
+    from contour.remount_bsl import assert_bsl_mount_healthy, published_workspace
+    from contour.sources import published_path_for
+
+    docker = runner if runner is not None else SubprocessRunner()
+    src = published_workspace(database, published_path_for(database))
+
+    def check() -> object:
+        return assert_bsl_mount_healthy(
+            docker, database.services.bsl_container, published_src=src
+        )
+
+    return check
+
+
 def run_bsl_layer(
     database: DatabaseConfig,
     revision: str,
@@ -67,6 +88,7 @@ def run_bsl_layer(
         resume=resume,
         observe_cap=observe_cap,
         on_observe=on_observe,
+        mount_check=_bsl_mount_check(database, runner),
     )
     storage_id = dockerutil.volume_identity(
         database.storage.code_index_volume, runner=runner
