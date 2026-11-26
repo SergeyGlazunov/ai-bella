@@ -307,23 +307,67 @@ EMPTY_LAYER_SAMPLE_WARNING = (
 )
 
 
-def graph_metadata_object_count(
+# Contract mirrored from compose/mcp_for_1c/1c-mcp-suite/graph_integrity.py
+# (FIX-27): same O(1) store-count queries and the same orphan threshold. A
+# parity test keeps the constants and verdicts in sync.
+ORPHAN_ALARM_PCT = 1.0
+HAS_METHOD_COUNT_CYPHER = "MATCH ()-[r:HAS_METHOD]->() RETURN count(r) AS has_method;"
+GRAPH_OWNERSHIP_CYPHER = (
+    "MATCH (n:MetadataObject) RETURN count(n) AS objects;",
+    "MATCH (m:Module) RETURN count(m) AS modules;",
+    "MATCH (c:Callable) RETURN count(c) AS callables;",
+    HAS_METHOD_COUNT_CYPHER,
+)
+OWNERSHIP_OK = "ok"
+_COUNT_HEADERS = ("objects", "modules", "callables", "has_method")
+
+
+def graph_ownership_report(
+    callables: int, modules: int, has_method: int, objects: int | None = None
+) -> dict:
+    """Ownership verdict; same state machine as ``graph_integrity.ownership_report``."""
+    callables = max(0, int(callables or 0))
+    modules = max(0, int(modules or 0))
+    has_method = max(0, int(has_method or 0))
+    objects = None if objects is None else max(0, int(objects))
+    without_owner = max(0, callables - has_method)
+    orphan_pct = round(100.0 * without_owner / callables, 3) if callables else 0.0
+    if callables == 0:
+        state = "empty" if not objects else "no_code_layer"
+    elif modules == 0 or has_method == 0:
+        state = "broken"
+    elif orphan_pct >= ORPHAN_ALARM_PCT:
+        state = "partial"
+    else:
+        state = OWNERSHIP_OK
+    return {
+        "state": state,
+        "objects": objects if objects is not None else 0,
+        "callables": callables,
+        "modules": modules,
+        "has_method": has_method,
+        "without_owner": without_owner,
+        "orphan_pct": orphan_pct,
+    }
+
+
+def graph_ownership_counts(
     neo4j_container: str,
     *,
     runner: DockerRunner | None = None,
     neo4j_user: str = "neo4j",
-) -> int:
-    """One aggregating Cypher count of ``MetadataObject`` nodes."""
+) -> dict[str, int]:
+    """O(1) store counts (objects, modules, callables, has_method) in one exec."""
     if not str(neo4j_container or "").strip():
         raise RuntimeError("neo4j_container is required for graph health check")
     docker = runner if runner is not None else SubprocessRunner()
     user = str(neo4j_user or "neo4j").replace("'", "")
-    cypher = "MATCH (n:MetadataObject) RETURN count(n) AS c;"
+    script = "\\n".join(GRAPH_OWNERSHIP_CYPHER)
     # Password stays in container env (same contract as probe_graph.sh).
     inner = (
         'PASS="${HC_NEO4J_PASSWORD:-${NEO4J_PASSWORD:-}}"; '
         'if [ -z "$PASS" ]; then echo "graph health: no password" >&2; exit 2; fi; '
-        f"printf '%s\\n' '{cypher}' | "
+        f"printf '%b\\n' '{script}' | "
         f"cypher-shell -u '{user}' -p \"$PASS\" --format plain"
     )
     result = docker.run(
@@ -331,15 +375,33 @@ def graph_metadata_object_count(
         timeout=DEFAULT_RUNTIME_POLICY.docker_command_timeout_seconds,
     )
     text = (result.stdout or "") + "\n" + (result.stderr or "")
-    # plain format: header "c" then a number row; take the last integer token.
-    counts = [int(m.group(0)) for m in re.finditer(r"(?m)^\s*(\d+)\s*$", text)]
-    if not counts:
-        # Fallback: any trailing integer after noise.
-        nums = re.findall(r"\b(\d+)\b", text)
-        if not nums:
-            raise RuntimeError(f"graph health: no count in cypher output: {text!r}")
-        return int(nums[-1])
-    return int(counts[-1])
+    counts: dict[str, int] = {}
+    pending: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip().strip('"')
+        if line in _COUNT_HEADERS:
+            pending = line
+        elif pending is not None and re.fullmatch(r"\d+", line):
+            counts[pending] = int(line)
+            pending = None
+    missing = [name for name in _COUNT_HEADERS if name not in counts]
+    if missing:
+        raise RuntimeError(
+            f"graph health: missing counts {missing} in cypher output: {text!r}"
+        )
+    return counts
+
+
+def graph_metadata_object_count(
+    neo4j_container: str,
+    *,
+    runner: DockerRunner | None = None,
+    neo4j_user: str = "neo4j",
+) -> int:
+    """``MetadataObject`` node count (part of the ownership counts batch)."""
+    return graph_ownership_counts(
+        neo4j_container, runner=runner, neo4j_user=neo4j_user
+    )["objects"]
 
 
 def verify_index_health(
@@ -351,22 +413,36 @@ def verify_index_health(
     min_index_files: int = 1,
     min_graph_objects: int = 1,
 ) -> list[str]:
-    """Cheap publish gate: SQLite files count + one Neo4j MetadataObject count.
+    """Cheap publish gate: SQLite files count + Neo4j ownership store counts.
 
-    Per-file content probes stay available via ``verify_indexes`` /
-    ``CONTOUR_CONTENT_PROBES=1``.
+    Graph integrity follows ``graph_integrity.ownership_report``: an orphan share
+    below ``ORPHAN_ALARM_PCT`` is fine (e.g. 28 enum-form procedures = 0.012%);
+    ``partial`` / ``broken`` / no code layer block publish. Per-file content
+    probes stay available via ``verify_indexes`` / ``CONTOUR_CONTENT_PROBES=1``.
     """
     layers = frozenset(required_layers)
     if "code_index" in layers:
         assert_code_index_nonempty(Path(published_src), min_files=min_index_files)
     if "graph" in layers:
-        graph_count = graph_metadata_object_count(
-            neo4j_container, runner=docker
-        )
-        if graph_count < int(min_graph_objects):
+        counts = graph_ownership_counts(neo4j_container, runner=docker)
+        if counts["objects"] < int(min_graph_objects):
             raise RuntimeError(
-                f"graph empty: MetadataObject count={graph_count}, "
+                f"graph empty: MetadataObject count={counts['objects']}, "
                 f"need >= {min_graph_objects}"
+            )
+        report = graph_ownership_report(
+            counts["callables"],
+            counts["modules"],
+            counts["has_method"],
+            counts["objects"],
+        )
+        if report["state"] != OWNERSHIP_OK:
+            raise RuntimeError(
+                f"graph ownership {report['state']}: callables="
+                f"{report['callables']} modules={report['modules']} "
+                f"has_method={report['has_method']} "
+                f"without_owner={report['without_owner']} "
+                f"({report['orphan_pct']}%, alarm at {ORPHAN_ALARM_PCT}%)"
             )
     return []
 

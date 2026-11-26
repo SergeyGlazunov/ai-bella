@@ -157,8 +157,9 @@ def test_request_close_writes_meta_before_apply_close(tmp_path: Path):
         events = persist_then_apply(conn, cfg, docker)
         assert events[0] == ("meta", "1")
         assert events[1] == "apply"
-        assert docker.meta_at_first_mutation == "1"
-        assert docker.calls
+        # Graph close is meta-only now: no docker mutation at all.
+        assert docker.meta_at_first_mutation is None
+        assert not any(c[:2] == ["docker", "stop"] for c in docker.calls)
         assert get_meta(conn, "reads_closed") == ""
     finally:
         conn.close()
@@ -180,7 +181,7 @@ def test_apply_close_idempotent_when_already_closed(tmp_path: Path):
     apply_close(cfg, docker)
     apply_close(cfg, docker)
     stops = [c for c in docker.calls if c[:2] == ["docker", "stop"]]
-    assert len(stops) == 1
+    assert stops == []
     disconnects = [
         c for c in docker.calls if c[:3] == ["docker", "network", "disconnect"]
     ]
@@ -191,7 +192,7 @@ def test_apply_close_idempotent_when_already_closed(tmp_path: Path):
 
 def test_open_reads_idempotent_when_already_open(tmp_path: Path):
     cfg = _make_config(tmp_path)
-    docker = FakeReadsDocker()
+    docker = FakeReadsDocker(graph_status="exited")
     apply_close(cfg, docker)
     open_reads(cfg, docker)
     open_reads(cfg, docker)
@@ -200,13 +201,13 @@ def test_open_reads_idempotent_when_already_open(tmp_path: Path):
     assert "ai-stack_default" in docker.connected_networks
 
 
-def test_apply_close_stops_graph_not_bsl(tmp_path: Path):
+def test_apply_close_does_not_stop_graph_or_bsl(tmp_path: Path):
     cfg = _make_config(tmp_path)
     docker = FakeReadsDocker()
     apply_close(cfg, docker)
 
-    assert ["docker", "stop", "mcp-metadata-graph"] in docker.calls
-    assert ["docker", "stop", "bsl-indexer"] not in docker.calls
+    assert not any(c[:2] == ["docker", "stop"] for c in docker.calls)
+    assert docker.graph_status == "running"
     assert not any("daemon" in c and "stop" in c for c in docker.calls)
     assert not any(c and c[0] == "iptables" for c in docker.calls)
     assert [
@@ -237,10 +238,11 @@ def test_verify_closed_true_while_bsl_still_on_webui(tmp_path: Path):
     assert verify_closed(cfg, docker) is True
 
 
-def test_verify_closed_false_when_restrictions_missing(tmp_path: Path):
+def test_verify_closed_true_even_when_graph_running(tmp_path: Path):
+    """Graph close is meta-only; a running MCP does not fail verification."""
     cfg = _make_config(tmp_path)
     docker = FakeReadsDocker()
-    assert verify_closed(cfg, docker) is False
+    assert verify_closed(cfg, docker) is True
 
 
 def test_verify_closed_true_when_iptables_check_raises(tmp_path: Path):
@@ -264,7 +266,7 @@ def test_apply_close_ok_when_iptables_unavailable(tmp_path: Path):
     docker = NoIptables()
     apply_close(cfg, docker)
     assert verify_closed(cfg, docker) is True
-    assert ["docker", "stop", "mcp-metadata-graph"] in docker.calls
+    assert not any(c[:2] == ["docker", "stop"] for c in docker.calls)
     assert "ai-stack_default" in docker.connected_networks
 
 
@@ -297,11 +299,10 @@ def test_wait_server_idle_ok_when_probe_idle(tmp_path: Path):
     wait_server_idle(cfg, docker, attempts=1, interval=0)
 
 
-def test_wait_server_idle_raises_if_graph_still_running(tmp_path: Path):
+def test_wait_server_idle_ignores_running_graph(tmp_path: Path):
     cfg = _make_config(tmp_path)
     docker = FakeReadsDocker(graph_status="running", established=0, probe_idle=True)
-    with pytest.raises(RuntimeError, match="(?i)running"):
-        wait_server_idle(cfg, docker, attempts=1, interval=0)
+    wait_server_idle(cfg, docker, attempts=1, interval=0)
 
 
 def test_wait_server_idle_polls_until_idle(tmp_path: Path):
@@ -318,14 +319,14 @@ def test_wait_server_idle_polls_until_idle(tmp_path: Path):
 
 def test_open_reads_starts_graph_keeps_bsl_online(tmp_path: Path):
     cfg = _make_config(tmp_path)
-    docker = FakeReadsDocker()
+    docker = FakeReadsDocker(graph_status="exited")
     apply_close(cfg, docker)
     assert verify_closed(cfg, docker) is True
     assert "ai-stack_default" in docker.connected_networks
     open_reads(cfg, docker)
     assert ["docker", "start", "mcp-metadata-graph"] in docker.calls
     assert "ai-stack_default" in docker.connected_networks
-    assert verify_closed(cfg, docker) is False
+    assert docker.graph_status == "running"
 
 
 # --- Task 8 Block 3: DatabaseReadController --------------------------------------
@@ -438,20 +439,20 @@ def test_partial_close_restores_previous_availability(tmp_path: Path):
     conn = _init_conn(tmp_path)
     gate_src = _seed_open_gates(tmp_path)
 
-    class FailGraphStop(FlexibleReadsDocker):
-        def run(self, cmd: list[str], *, timeout: float | None = None):
-            if cmd[:2] == ["docker", "stop"]:
-                self.graph_status = "exited"
-                raise RuntimeError("graph stop failed after exit")
-            return super().run(cmd, timeout=timeout)
+    class BusyBsl(FlexibleReadsDocker):
+        def idle_probe(self) -> bool:
+            return False
 
-    docker = FailGraphStop(published_src=gate_src)
+    docker = BusyBsl(published_src=gate_src)
     ctrl = DatabaseReadController(ubd, conn, docker, open_gate_src=gate_src)
-    with pytest.raises(RuntimeError, match="graph stop failed"):
+    with pytest.raises(RuntimeError, match="busy"):
         ctrl.close()
-    # Graph may already be stopped; restore what this attempt closed when safe.
+    # Graph was meta-closed before code_index refused; restore when safe.
+    assert ctrl.is_closed("graph") is True
     ctrl.reopen_if_safe_after_pre_activation_failure()
+    assert ctrl.is_closed("graph") is False
     assert docker.graph_status == "running"
+    assert not any(c[:2] == ["docker", "stop"] for c in docker.calls)
     assert ubd.services.webui_network in docker.connected_networks
 
 
@@ -584,3 +585,50 @@ def test_watcher_stays_paused_during_active_job(tmp_path: Path):
         ctrl.open_layer("code_index")
     assert 'path = "/repos/SRC"' in toml.read_text(encoding="utf-8")
     assert ubd.services.webui_network in docker.connected_networks
+
+
+def _ubd_with_toml(tmp_path: Path):
+    from dataclasses import replace
+
+    cfg = _make_config(tmp_path)
+    ubd = cfg.databases["ubd"]
+    toml = tmp_path / "daemon.toml"
+    toml.write_text('[[paths]]\npath = "/repos/SRC"\n', encoding="utf-8")
+    return replace(ubd, services=replace(ubd.services, bsl_daemon_toml=str(toml)))
+
+
+def test_close_graph_does_not_stop_container(tmp_path: Path):
+    from contour.reads import DatabaseReadController, scoped_read_key
+
+    ubd = _ubd_with_toml(tmp_path)
+    conn = _init_conn(tmp_path)
+    docker = FlexibleReadsDocker()
+    ctrl = DatabaseReadController(ubd, conn, docker)
+    ctrl.close_layer("graph")
+    assert not any(c[:2] == ["docker", "stop"] for c in docker.calls)
+    assert not any(c and c[0] == "iptables" for c in docker.calls)
+    assert docker.graph_status == "running"
+    assert get_meta(conn, scoped_read_key("reads_closed", "ubd", "graph")) == "1"
+    assert (
+        get_meta(conn, scoped_read_key("reads_close_requested", "ubd", "graph"))
+        == "1"
+    )
+
+
+def test_open_graph_self_heals_if_stopped_externally(tmp_path: Path):
+    from contour.reads import DatabaseReadController, scoped_read_key
+
+    ubd = _ubd_with_toml(tmp_path)
+    conn = _init_conn(tmp_path)
+    for flag in ("reads_closed", "reads_close_requested"):
+        set_meta(conn, scoped_read_key(flag, "ubd", "graph"), "1")
+    docker = FlexibleReadsDocker(graph_status="exited")
+    ctrl = DatabaseReadController(ubd, conn, docker)
+    ctrl.open_layer("graph")
+    assert ["docker", "start", ubd.services.graph_mcp] in docker.calls
+    assert docker.graph_status == "running"
+    assert get_meta(conn, scoped_read_key("reads_closed", "ubd", "graph")) == ""
+    assert (
+        get_meta(conn, scoped_read_key("reads_close_requested", "ubd", "graph"))
+        == ""
+    )

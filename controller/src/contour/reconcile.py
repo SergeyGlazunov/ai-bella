@@ -26,7 +26,7 @@ from contour.index_graph import (
 from contour.lock import acquire
 from contour.schedule import duration_warn_seconds, may_write
 from contour.runtime_policy import DEFAULT_RUNTIME_POLICY, WriterStillAlive
-from contour.state import StateStore
+from contour.state import StateStore, _utc_now
 from contour.verify import SubprocessGitDiffRunner
 
 DEFAULT_DB = "/srv/ai-contour/state/state.db"
@@ -1127,6 +1127,60 @@ def reap_database_jobs(
         return "unknown"
 
 
+ORPHANED_RUN_MESSAGE = "aborted: orphaned run reconciled after crash/reboot"
+ORPHANED_STATE_DETAIL = (
+    "indexing aborted (orphaned run reconciled after crash/reboot); rebuild needed"
+)
+
+
+def reconcile_orphaned_runs(
+    conn: sqlite3.Connection, database: str, *, now: str | None = None
+) -> list[int]:
+    """Close runs left open by a crash/reboot and unstick ``building`` state.
+
+    Call only after ``reap_database_jobs`` returned ``"idle"`` (no busy or
+    unknown writer) while holding the global lock. ``published_revision`` and
+    each layer's ``applied_revision`` are preserved. Returns closed run ids.
+    """
+    stamp = now or _utc_now()
+    rows = conn.execute(
+        "SELECT id FROM runs WHERE database = ? AND finished_at IS NULL",
+        (database,),
+    ).fetchall()
+    closed = [int(row["id"]) for row in rows]
+    try:
+        for run_id in closed:
+            conn.execute(
+                """
+                UPDATE runs
+                SET finished_at = ?, result = 'failed', message = ?
+                WHERE id = ? AND finished_at IS NULL
+                """,
+                (stamp, ORPHANED_RUN_MESSAGE, run_id),
+            )
+        conn.execute(
+            """
+            UPDATE layer_state
+            SET status = 'failed', updated_at = ?
+            WHERE database = ? AND status = 'building'
+            """,
+            (stamp, database),
+        )
+        conn.execute(
+            """
+            UPDATE database_state
+            SET lifecycle_status = 'failed', detail = ?, updated_at = ?
+            WHERE database = ? AND lifecycle_status = 'indexing'
+            """,
+            (ORPHANED_STATE_DETAIL, stamp, database),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return closed
+
+
 def reap_jobs(conn: sqlite3.Connection, docker, *, cfg=None) -> str:
     """Legacy UBD-only reap. Return idle|busy; raise WriterStateUnknown if unknown.
 
@@ -1464,9 +1518,17 @@ def _reconcile_v2_locked(
     for db in selected:
         state.register_database(db.name, _source_kind(db))
         try:
-            reap_database_jobs(conn, db.name, docker, cfg=cfg)
+            reaped = reap_database_jobs(conn, db.name, docker, cfg=cfg)
         except Exception as exc:
             _safe_send(send, cfg, f"{db.name}: reap failed: {exc}")
+            continue
+        # Only a fully idle database (no busy/unknown writer) can have orphans;
+        # we hold the global flock, so no live run of ours is in flight.
+        if reaped == "idle":
+            try:
+                reconcile_orphaned_runs(conn, db.name)
+            except Exception as exc:
+                _safe_send(send, cfg, f"{db.name}: orphan reconcile failed: {exc}")
 
     for db in selected:
         window = _fresh_may_write()

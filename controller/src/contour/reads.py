@@ -19,10 +19,6 @@ from contour.remount_bsl import (
 )
 from contour.sources import published_path_for
 
-# Host DROP on bsl_publish_port is optional (ADM-SAPHX-TECH: no host/LAN MCP
-# clients; updates off-hours). Required close = graph stop + WebUI network cut.
-_FW_ERRORS = (subprocess.CalledProcessError, FileNotFoundError, OSError)
-
 _LAYER_ORDER = ("code_index", "graph")
 
 
@@ -45,9 +41,13 @@ def request_close(db) -> None:
 
 
 def apply_close(cfg, docker) -> None:
-    """Close graph MCP for writes. Keep BSL on the WebUI network (WAL-safe reads)."""
-    if _inspect_status(cfg, docker) == "running":
-        docker.run(["docker", "stop", cfg.services.graph_mcp])
+    """Legacy close: graph MCP stays running (no ``docker stop``).
+
+    The close window is tracked by meta flags (see ``request_close`` and
+    ``DatabaseReadController``). Torn reads during the short Neo4j write window
+    are surfaced as ``degraded`` by the MCP ownership report, not by stopping it.
+    """
+    del cfg, docker
 
 
 def open_reads(cfg, docker) -> None:
@@ -63,7 +63,6 @@ def open_reads(cfg, docker) -> None:
                 cfg.services.bsl_container,
             ]
         )
-    _try_firewall_undrop(cfg, docker)
 
 
 def _inspect_status(cfg, docker) -> str:
@@ -92,51 +91,10 @@ def _network_names(cfg, docker) -> str:
     return result.stdout
 
 
-def _firewall_blocked(cfg, docker) -> bool:
-    port = str(cfg.services.bsl_publish_port)
-    try:
-        result = docker.run(
-            ["iptables", "-C", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP"]
-        )
-        return result.returncode == 0
-    except _FW_ERRORS:
-        return False
-
-
-def _try_firewall_drop(cfg, docker) -> None:
-    """Best-effort host DROP; not required for verify_closed."""
-    if _firewall_blocked(cfg, docker):
-        return
-    port = str(cfg.services.bsl_publish_port)
-    try:
-        docker.run(
-            ["iptables", "-I", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP"]
-        )
-    except _FW_ERRORS:
-        return
-
-
-def _try_firewall_undrop(cfg, docker) -> None:
-    """Best-effort remove DROP if present (cleanup after optional apply).
-
-    Bounded loop: without CAP_NET_ADMIN iptables fails and is swallowed; never
-    spin forever if -C stays true while -D is a no-op.
-    """
-    port = str(cfg.services.bsl_publish_port)
-    for _ in range(32):
-        if not _firewall_blocked(cfg, docker):
-            return
-        try:
-            docker.run(
-                ["iptables", "-D", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP"]
-            )
-        except _FW_ERRORS:
-            return
-
-
 def verify_closed(cfg, docker) -> bool:
-    """Closed iff graph MCP is down. BSL stays on WebUI network during index."""
-    return _inspect_status(cfg, docker) != "running"
+    """Graph close is a meta flag only; never requires the MCP to be stopped."""
+    del cfg, docker
+    return True
 
 
 def wait_server_idle(
@@ -147,7 +105,10 @@ def wait_server_idle(
     interval: float = 1.0,
     required_layers: Sequence[str] | None = None,
 ) -> None:
-    """Poll graph inspect + IdleProbe until idle, or raise. Not sleep-N-as-drain."""
+    """Poll IdleProbe until idle, or raise. Not sleep-N-as-drain.
+
+    The graph MCP stays running during writes, so it is never required to be down.
+    """
     if attempts < 1:
         attempts = 1
     layers = (
@@ -155,21 +116,14 @@ def wait_server_idle(
         if required_layers is not None
         else frozenset({"code_index", "graph"})
     )
-    need_graph = "graph" in layers
     need_code = "code_index" in layers
-    last_status = ""
     last_idle = False
     for i in range(attempts):
-        last_status = _inspect_status(cfg, docker) if need_graph else "exited"
         last_idle = bool(docker.idle_probe()) if need_code else True
-        graph_idle = (not need_graph) or last_status != "running"
-        code_idle = (not need_code) or last_idle
-        if graph_idle and code_idle:
+        if (not need_code) or last_idle:
             return
         if i + 1 < attempts and interval > 0:
             time.sleep(interval)
-    if need_graph and last_status == "running":
-        raise RuntimeError(f"graph mcp still running ({cfg.services.graph_mcp})")
     if need_code and not last_idle:
         raise RuntimeError("bsl idle probe busy")
     raise RuntimeError("wait_server_idle exceeded attempts")
@@ -296,9 +250,10 @@ class DatabaseReadController:
         services = self.database.services
         set_meta(self.conn, scoped_read_key("reads_close_requested", name, layer), "1")
         if layer == "graph":
-            status = self._graph_status()
-            if status == "running":
-                self.docker.run(["docker", "stop", services.graph_mcp])
+            # Graph MCP stays up: reads_closed is orchestrator meta (active
+            # write window), not a docker stop. The ~5 min torn-read window is
+            # reported as degraded by the MCP ownership check.
+            pass
         elif layer == "code_index":
             # Product contract: a failed/nightly DB must not kill chat MCP.
             # BSL code-index is SQLite WAL — readers stay on webui_network while
@@ -342,7 +297,6 @@ class DatabaseReadController:
                         services.bsl_container,
                     ]
                 )
-            self._try_firewall_undrop()
             self._restore_watcher()
         else:
             raise ValueError(f"unknown layer: {layer}")
@@ -363,7 +317,8 @@ class DatabaseReadController:
 
     def _layer_verify_closed(self, layer: str) -> bool:
         if layer == "graph":
-            return self._graph_status() != "running"
+            # Meta-only close; the MCP container is intentionally left running.
+            return True
         if layer == "code_index":
             # Network stays up; "closed" is the SQLite write-window flag only.
             return True
@@ -392,56 +347,6 @@ class DatabaseReadController:
             ]
         )
         return result.stdout or ""
-
-    def _try_firewall_drop(self) -> None:
-        port = str(self.database.services.bsl_publish_port)
-        try:
-            check = self.docker.run(
-                ["iptables", "-C", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP"]
-            )
-            if check.returncode == 0:
-                return
-            self.docker.run(
-                ["iptables", "-I", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP"]
-            )
-        except _FW_ERRORS:
-            return
-
-    def _try_firewall_undrop(self) -> None:
-        """Best-effort; optional. ai-contour has no CAP_NET_ADMIN — failures are OK."""
-        port = str(self.database.services.bsl_publish_port)
-        for _ in range(32):
-            try:
-                check = self.docker.run(
-                    [
-                        "iptables",
-                        "-C",
-                        "INPUT",
-                        "-p",
-                        "tcp",
-                        "--dport",
-                        port,
-                        "-j",
-                        "DROP",
-                    ]
-                )
-                if check.returncode != 0:
-                    return
-                self.docker.run(
-                    [
-                        "iptables",
-                        "-D",
-                        "INPUT",
-                        "-p",
-                        "tcp",
-                        "--dport",
-                        port,
-                        "-j",
-                        "DROP",
-                    ]
-                )
-            except _FW_ERRORS:
-                return
 
     def _pause_watcher(self) -> None:
         """Do not strip [[paths]] from daemon.toml; isolate via webui_network only.

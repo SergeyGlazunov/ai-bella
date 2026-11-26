@@ -343,27 +343,111 @@ def test_verify_index_health_code_index_only(tmp_path: Path):
     ) == []
 
 
-def test_verify_index_health_graph_count(tmp_path: Path):
-    class FakeDocker:
-        def run(self, cmd, *, timeout=None, env=None):
-            assert "MATCH (n:MetadataObject)" in " ".join(cmd)
-            return type("R", (), {"stdout": "c\n42\n", "stderr": "", "returncode": 0})()
+class _CountsDocker:
+    """cypher-shell --format plain output for the four ownership counts."""
 
+    def __init__(self, *, objects: int, modules: int, callables: int, has_method: int):
+        self.calls: list[list[str]] = []
+        self._out = (
+            f"objects\n{objects}\nmodules\n{modules}\n"
+            f"callables\n{callables}\nhas_method\n{has_method}\n"
+        )
+
+    def run(self, cmd, *, timeout=None, env=None):
+        self.calls.append(list(cmd))
+        return type("R", (), {"stdout": self._out, "stderr": "", "returncode": 0})()
+
+
+def test_verify_index_health_graph_count(tmp_path: Path):
+    docker = _CountsDocker(objects=42, modules=10, callables=100, has_method=100)
     assert (
         verify_index_health(
             published_src=tmp_path,
             required_layers=["graph"],
             neo4j_container="neo4j-test",
-            docker=FakeDocker(),
+            docker=docker,
         )
         == []
     )
+    joined = " ".join(docker.calls[0])
+    assert "MATCH (n:MetadataObject)" in joined
+    assert "HAS_METHOD" in joined
+
+
+def test_verify_graph_uses_ownership_report_threshold(tmp_path: Path):
+    # (a) 28 orphan procedures of 240000 = 0.012% < 1.0% -> ok.
+    ok = _CountsDocker(
+        objects=50000, modules=14000, callables=240000, has_method=239972
+    )
+    assert (
+        verify_index_health(
+            published_src=tmp_path,
+            required_layers=["graph"],
+            neo4j_container="neo4j-test",
+            docker=ok,
+        )
+        == []
+    )
+    # (b) HAS_METHOD collapsed -> broken/partial, publish must be blocked.
+    bad = _CountsDocker(
+        objects=50000, modules=14000, callables=240000, has_method=10000
+    )
+    with pytest.raises(RuntimeError, match="ownership"):
+        verify_index_health(
+            published_src=tmp_path,
+            required_layers=["graph"],
+            neo4j_container="neo4j-test",
+            docker=bad,
+        )
+    # (c) no ownership edges at all -> broken.
+    broken = _CountsDocker(objects=5, modules=0, callables=100, has_method=0)
+    with pytest.raises(RuntimeError, match="ownership broken"):
+        verify_index_health(
+            published_src=tmp_path,
+            required_layers=["graph"],
+            neo4j_container="neo4j-test",
+            docker=broken,
+        )
+
+
+def test_ownership_contract_matches_graph_integrity():
+    import importlib.util
+
+    mod_path = (
+        Path(__file__).resolve().parents[2]
+        / "compose"
+        / "mcp_for_1c"
+        / "1c-mcp-suite"
+        / "graph_integrity.py"
+    )
+    if not mod_path.is_file():  # pragma: no cover - vendor tree absent
+        pytest.skip("graph_integrity.py not present")
+    spec = importlib.util.spec_from_file_location("_graph_integrity", mod_path)
+    gi = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gi)
+    from contour import verify
+
+    assert verify.ORPHAN_ALARM_PCT == gi.ORPHAN_ALARM_PCT
+    assert "count(r)" in gi.HAS_METHOD_COUNT_CYPHER
+    assert gi.HAS_METHOD_COUNT_CYPHER.split(" AS ")[0] in verify.HAS_METHOD_COUNT_CYPHER
+    for args in [
+        (240000, 14000, 239972, 1),
+        (240000, 14000, 10000, 1),
+        (100, 0, 0, 5),
+        (0, 0, 0, 5),
+        (0, 0, 0, 0),
+        (1000, 10, 990, 5),
+    ]:
+        assert (
+            verify.graph_ownership_report(*args)["state"]
+            == gi.ownership_report(*args)["state"]
+        )
 
 
 def test_verify_index_health_graph_empty_raises(tmp_path: Path):
-    class FakeDocker:
-        def run(self, cmd, *, timeout=None, env=None):
-            return type("R", (), {"stdout": "c\n0\n", "stderr": "", "returncode": 0})()
+    class FakeDocker(_CountsDocker):
+        def __init__(self):
+            super().__init__(objects=0, modules=0, callables=0, has_method=0)
 
     with pytest.raises(RuntimeError, match="graph empty"):
         verify_index_health(

@@ -241,7 +241,14 @@ def run_database_pipeline(
         message = str(exc) or exc.__class__.__name__
         if entry_read_error:
             message = f"{message}; also could not read prior reads state: {entry_read_error}"
-        if not activated:
+        if activated:
+            # Never leave the read gate closed after a deferred stage. The
+            # layer already recorded as failed; mark_published is not reached.
+            try:
+                reads.open()
+            except Exception as open_exc:
+                message = f"{message}; also failed to reopen reads: {open_exc}"
+        else:
             message = _reopen_reads_after_pre_activation(
                 reads, close_attempted, reads_closed_on_entry, message
             )

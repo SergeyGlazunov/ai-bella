@@ -20,6 +20,7 @@ from contour.index_graph import graph_full_needed_key, set_graph_full_needed
 from contour.pipeline import PipelineResult
 from contour.pipeline import run_database_pipeline as _run_database_pipeline
 from contour.profiles import LayerResult
+from contour.runtime_policy import WriteWindowClosed, WriterStillAlive
 from contour.sources import PreparedSource, write_revision
 from contour.state import StateStore
 from contour.verify import Samples
@@ -520,3 +521,161 @@ def test_pipeline_remount_failure_reopens_reads(tmp_path: Path):
     assert "stale bind" in result.message
     assert reads.is_closed() is False
     assert "open" in reads.events
+
+
+class _DeferringLayers(FakeLayers):
+    """Raises ``exc`` after marking the first layer building (real-runner shape)."""
+
+    def __init__(self, exc: BaseException, *, ok_first: bool = False) -> None:
+        super().__init__()
+        self._exc = exc
+        self._ok_first = ok_first
+
+    def run(
+        self,
+        database,
+        revision,
+        run_id,
+        *,
+        full_needed=False,
+        may_write=None,
+        on_layer_start=None,
+        on_layer_result=None,
+        on_layer_error=None,
+    ):
+        del may_write, full_needed
+        order = [
+            layer for layer in ("code_index", "graph")
+            if layer in database.required_layers
+        ]
+        for idx, layer in enumerate(order):
+            if self._ok_first and idx == 0:
+                on_layer_start(layer)
+                on_layer_result(
+                    LayerResult(layer, revision, f"{layer}-storage", "img")
+                )
+                continue
+            if isinstance(self._exc, WriteWindowClosed):
+                # Gate refused before starting this layer.
+                on_layer_error(layer, self._exc)
+                raise self._exc
+            on_layer_start(layer)
+            on_layer_error(layer, self._exc)
+            raise self._exc
+        return []
+
+
+def _seed_published(state: StateStore, revision: str = "r0") -> None:
+    state.mark_published("ubd", revision)
+
+
+def test_writer_still_alive_after_activate_reopens_reads_and_defers(tmp_path: Path):
+    conn, state, database, prepared = _setup(
+        tmp_path, "ubd", frozenset({"code_index", "graph"})
+    )
+    _seed_published(state)
+    reads = RecordingReads()
+    result = run_database_pipeline(
+        database,
+        FakeSource(prepared),
+        state,
+        reads,
+        _DeferringLayers(WriterStillAlive("graph still running"), ok_first=True),
+        FakeProbes(),
+        conn=conn,
+        samples=Samples(bsl_paths=["a.bsl"], xml_paths=[], deletions=[]),
+    )
+    assert result.result == "deferred"
+    assert "open" in reads.events
+    assert reads.is_closed() is False
+    row = state.get_database("ubd")
+    assert row["published_revision"] == "r0"
+    by_layer = {
+        r["layer"]: r["status"]
+        for r in conn.execute(
+            "SELECT layer, status FROM layer_state WHERE database='ubd'"
+        )
+    }
+    assert by_layer.get("graph") == "failed"
+    run = conn.execute(
+        "SELECT result, finished_at FROM runs WHERE id=?", (result.run_id,)
+    ).fetchone()
+    assert run["result"] == "deferred"
+    assert run["finished_at"]
+
+
+def test_write_window_closed_after_activate_reopens_reads(tmp_path: Path):
+    conn, state, database, prepared = _setup(
+        tmp_path, "ubd", frozenset({"code_index", "graph"})
+    )
+    _seed_published(state)
+    reads = RecordingReads()
+    result = run_database_pipeline(
+        database,
+        FakeSource(prepared),
+        state,
+        reads,
+        _DeferringLayers(WriteWindowClosed("deferred_window"), ok_first=True),
+        FakeProbes(),
+        conn=conn,
+        samples=Samples(bsl_paths=["a.bsl"], xml_paths=[], deletions=[]),
+    )
+    assert result.result == "deferred"
+    assert "open" in reads.events
+    assert reads.is_closed() is False
+    assert state.get_database("ubd")["published_revision"] == "r0"
+
+
+def test_deferred_after_activate_records_reopen_failure(tmp_path: Path):
+    conn, state, database, prepared = _setup(
+        tmp_path, "ubd", frozenset({"code_index", "graph"})
+    )
+
+    class BrokenOpen(RecordingReads):
+        def open(self) -> None:
+            self.events.append("open")
+            raise RuntimeError("docker start failed")
+
+    reads = BrokenOpen()
+    result = run_database_pipeline(
+        database,
+        FakeSource(prepared),
+        state,
+        reads,
+        _DeferringLayers(WriterStillAlive("late")),
+        FakeProbes(),
+        conn=conn,
+        samples=Samples(bsl_paths=["a.bsl"], xml_paths=[], deletions=[]),
+    )
+    assert result.result == "deferred"
+    assert "docker start failed" in result.message
+    assert state.get_database("ubd")["published_revision"] is None
+
+
+def test_bad_graph_ownership_blocks_mark_published(tmp_path: Path):
+    from dataclasses import replace
+
+    from test_verify import _CountsDocker
+
+    conn, state, database, prepared = _setup(tmp_path, "kb", frozenset({"graph"}))
+    database = replace(
+        database, services=replace(database.services, neo4j_container="neo4j-test")
+    )
+    # No run_before_open on probes and no env flag -> cheap health gate path.
+    bad = _CountsDocker(objects=9, modules=3, callables=1000, has_method=10)
+    reads = RecordingReads()
+    result = run_database_pipeline(
+        database,
+        FakeSource(prepared),
+        state,
+        reads,
+        FakeLayers(),
+        object(),
+        conn=conn,
+        docker_runner=bad,
+        samples=Samples(bsl_paths=[], xml_paths=[], deletions=[]),
+    )
+    assert result.result == "failed"
+    assert "ownership" in result.message
+    assert state.get_database("kb")["published_revision"] is None
+    assert reads.is_closed() is False

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import json
 
+import pytest
 import yaml
 
 from contour.alert import send as alert_send
@@ -483,5 +484,160 @@ def test_cleanup_spares_config_protected_container(tmp_path: Path):
         assert "cid-job-ok" in removed
         assert "bsl-kb" not in removed
         assert "bsl-kb" not in docker.removed
+    finally:
+        conn.close()
+
+
+# --- Release 1 stage 2: orphaned runs --------------------------------------------
+
+
+def _seed_orphan_ubd(conn, *, job_status: str = "running") -> int:
+    """UBD with published r0, a crashed run on r1, graph building, job in docker."""
+    from contour.state import StateStore
+
+    state = StateStore(conn)
+    state.register_database("ubd", "git")
+    state.mark_layer("ubd", "graph", "r0", "ready", "vol", "img")
+    state.mark_published("ubd", "r0")
+    run_id = state.start_run("ubd", "r1")
+    state.mark_layer("ubd", "graph", "r1", "building", None, None)
+    state.set_lifecycle("ubd", "indexing")
+    conn.execute(
+        """
+        INSERT INTO jobs (database, run_id, stage, status, container_id, started_at)
+        VALUES ('ubd', ?, 'graph_full', ?, 'cid-writer', '2026-11-26T01:00:00Z')
+        """,
+        (run_id, job_status),
+    )
+    conn.commit()
+    return run_id
+
+
+def test_reconcile_closes_orphaned_run_and_resets_building_state_after_reboot(
+    tmp_path: Path,
+):
+    from test_reconcile_multidb import ScriptedDocker, _in_window, _v2_config
+
+    from contour.reconcile import ORPHANED_RUN_MESSAGE
+
+    cfg = _v2_config(tmp_path)
+    conn = init_db(str(tmp_path / "state.db"))
+    run_id = _seed_orphan_ubd(conn)
+    conn.close()
+
+    docker = ScriptedDocker(inspect_status="exited", wait_exit=255)
+    reconcile(
+        cfg,
+        timer=False,
+        measure=False,
+        now=_in_window(),
+        paths=RuntimePaths(
+            db_path=str(tmp_path / "state.db"),
+            lock_path=str(tmp_path / "sync.lock"),
+        ),
+        lock_backend=MemoryBackend(),
+        docker=docker,
+        database="ubd",
+        database_runner=lambda *a, **k: "success",
+    )
+    conn = init_db(str(tmp_path / "state.db"))
+    try:
+        run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        assert run["finished_at"]
+        assert run["result"] == "failed"
+        assert run["message"] == ORPHANED_RUN_MESSAGE
+        layer = conn.execute(
+            "SELECT status, applied_revision FROM layer_state "
+            "WHERE database='ubd' AND layer='graph'"
+        ).fetchone()
+        assert layer["status"] == "failed"
+        assert layer["applied_revision"] == "r0"
+        db = conn.execute(
+            "SELECT lifecycle_status, published_revision FROM database_state "
+            "WHERE database='ubd'"
+        ).fetchone()
+        assert db["lifecycle_status"] == "failed"
+        assert db["published_revision"] == "r0"
+        job = conn.execute("SELECT status, exit_code FROM jobs").fetchone()
+        assert job["status"] == "failed"
+        assert job["exit_code"] == 255
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("case", ["busy", "unknown"])
+def test_reconcile_does_not_close_orphaned_run_while_job_busy_or_unknown(
+    tmp_path: Path, case: str
+):
+    from test_reconcile_multidb import ScriptedDocker, _in_window, _v2_config
+
+    cfg = _v2_config(tmp_path)
+    conn = init_db(str(tmp_path / "state.db"))
+    run_id = _seed_orphan_ubd(conn)
+    conn.close()
+    if case == "busy":
+        docker = ScriptedDocker(inspect_status="running")
+    else:
+        # docker info (ping) works, but inspect of the writer fails.
+        docker = ScriptedDocker(fail_inspect=True)
+    reconcile(
+        cfg,
+        timer=False,
+        measure=False,
+        now=_in_window(),
+        paths=RuntimePaths(
+            db_path=str(tmp_path / "state.db"),
+            lock_path=str(tmp_path / "sync.lock"),
+        ),
+        lock_backend=MemoryBackend(),
+        docker=docker,
+        database="ubd",
+        database_runner=lambda *a, **k: "success",
+    )
+    conn = init_db(str(tmp_path / "state.db"))
+    try:
+        run = conn.execute("SELECT finished_at FROM runs WHERE id = ?", (run_id,)).fetchone()
+        assert run["finished_at"] is None
+        layer = conn.execute(
+            "SELECT status FROM layer_state WHERE database='ubd' AND layer='graph'"
+        ).fetchone()
+        assert layer["status"] == "building"
+        lifecycle = conn.execute(
+            "SELECT lifecycle_status FROM database_state WHERE database='ubd'"
+        ).fetchone()[0]
+        assert lifecycle == "indexing"
+    finally:
+        conn.close()
+
+
+def test_reconcile_orphaned_runs_uses_injected_now_and_is_scoped(tmp_path: Path):
+    from contour.reconcile import ORPHANED_RUN_MESSAGE, reconcile_orphaned_runs
+    from contour.state import StateStore
+
+    conn = init_db(str(tmp_path / "state.db"))
+    try:
+        run_id = _seed_orphan_ubd(conn)
+        state = StateStore(conn)
+        state.register_database("kb", "git")
+        kb_run = state.start_run("kb", "k1")
+        state.mark_layer("kb", "graph", "k1", "building", None, None)
+
+        closed = reconcile_orphaned_runs(conn, "ubd", now="2026-11-27T00:00:00Z")
+        assert closed == [run_id]
+        run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        assert run["finished_at"] == "2026-11-27T00:00:00Z"
+        assert run["message"] == ORPHANED_RUN_MESSAGE
+        # Other database untouched.
+        assert (
+            conn.execute("SELECT finished_at FROM runs WHERE id = ?", (kb_run,)).fetchone()[0]
+            is None
+        )
+        assert (
+            conn.execute(
+                "SELECT status FROM layer_state WHERE database='kb'"
+            ).fetchone()[0]
+            == "building"
+        )
+        assert reconcile_orphaned_runs(conn, "ubd") == []
     finally:
         conn.close()
