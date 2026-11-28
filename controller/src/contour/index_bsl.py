@@ -204,29 +204,47 @@ def _write_diagnostics(
     reason: str,
     last_state: tuple[str, str | None],
     stats: dict | None,
+    ok: bool = False,
+    include_daemon_log: bool | None = None,
 ) -> str | None:
-    """Daemon status JSON + stats + daemon.log tail on the host logs path."""
-    try:
-        status: object = bsl_status(container, runner=docker)
-    except Exception as exc:
-        status = f"(daemon status unavailable: {exc})"
-    body = "\n".join(
+    """Daemon status JSON + stats (+ daemon.log tail on failure) on host logs path."""
+    if include_daemon_log is None:
+        include_daemon_log = not ok
+    headline = f"bsl_index ok: {reason}" if ok else f"bsl_index failed: {reason}"
+    parts = [
+        headline,
+        f"last path state: {last_state[0]} ({last_state[1]})",
+    ]
+    if not ok:
+        try:
+            status: object = bsl_status(container, runner=docker)
+        except Exception as exc:
+            status = f"(daemon status unavailable: {exc})"
+        parts.extend(
+            [
+                "--- daemon status --json ---",
+                json.dumps(status, ensure_ascii=False, indent=2, sort_keys=True)
+                if isinstance(status, dict)
+                else str(status),
+            ]
+        )
+    parts.extend(
         [
-            f"bsl_index failed: {reason}",
-            f"last path state: {last_state[0]} ({last_state[1]})",
-            "--- daemon status --json ---",
-            json.dumps(status, ensure_ascii=False, indent=2, sort_keys=True)
-            if isinstance(status, dict)
-            else str(status),
             "--- stats --json ---",
             json.dumps(stats, ensure_ascii=False, sort_keys=True)
             if stats is not None
             else "(not collected)",
-            f"--- tail -n {DAEMON_LOG_TAIL_LINES} {DAEMON_LOG_PATH} ---",
-            _daemon_log_tail(container, docker),
-            "",
         ]
     )
+    if include_daemon_log:
+        parts.extend(
+            [
+                f"--- tail -n {DAEMON_LOG_TAIL_LINES} {DAEMON_LOG_PATH} ---",
+                _daemon_log_tail(container, docker),
+            ]
+        )
+    parts.append("")
+    body = "\n".join(parts)
     try:
         directory = _log_directory(_logs_dir_from_cfg(cfg))
         path = directory / f"contour-bsl-index-{job_id}.log"
@@ -368,10 +386,11 @@ def index_bsl(
 ) -> None:
     """Wait for the BSL daemon (sole writer) to finish indexing ``/repos/SRC``.
 
-    Records a ``bsl_index`` job (running → ok/failed). Fails fast on daemon
-    ``error`` / unwatched path / empty stats, with the daemon status JSON and
-    ``daemon.log`` tail saved to ``runtime.logs_path``. On ``observe_cap``
-    exhaustion raises ``WriterStillAlive`` with the same diagnostics.
+    Records a ``bsl_index`` job (running → ok/failed) and always writes
+    ``log_path`` under ``runtime.logs_path``. Failures include daemon status
+    JSON and a ``daemon.log`` tail; successes keep last path state + stats.
+    Fails fast on daemon ``error`` / unwatched path / empty stats. On
+    ``observe_cap`` exhaustion raises ``WriterStillAlive`` with diagnostics.
     """
     del may_write  # window gates *starting* work; the daemon is already running
     docker = _runner(runner)
@@ -490,4 +509,14 @@ def index_bsl(
         _finish_bsl_job(conn, job_id, ok=False, log_path=log_path)
         raise
 
-    _finish_bsl_job(conn, job_id, ok=True)
+    log_path = _write_diagnostics(
+        cfg,
+        docker,
+        container,
+        job_id=job_id,
+        reason="daemon ready with non-empty stats",
+        last_state=last_state,
+        stats=stats,
+        ok=True,
+    )
+    _finish_bsl_job(conn, job_id, ok=True, log_path=log_path)

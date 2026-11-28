@@ -118,6 +118,12 @@ def test_index_bsl_waits_for_daemon_without_exec_index(tmp_path: Path):
         assert job["exec_id"] is None
         assert job["container_id"] == cfg.services.bsl_container
         assert job["finished_at"]
+        assert job["log_path"]
+        log = Path(job["log_path"])
+        assert log.is_file()
+        text = log.read_text(encoding="utf-8")
+        assert "bsl_index ok" in text
+        assert "total_files" in text or "7920" in text or "files" in text
     finally:
         conn.close()
 
