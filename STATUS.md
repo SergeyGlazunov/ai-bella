@@ -47,9 +47,17 @@ Stand night **2026-11-26/27** (`ai-contour.service` 01:30→02:58, exit 0):
 
 `graph_full_needed` and `reads_closed:*` cleared after publish. Orphaned kb run 154 auto-closed by `reconcile_orphaned_runs`.
 
-## Release 2 (code ready, flag off)
+## Release 2 (canary on stand)
 
-Branch work: `METADATA_PARTIAL_CONFIG_XML` (default **false**) — incremental `Configuration.xml` `ChildObjects` delta. **Not enabled on stand** until canary (dry-run + one night). See `VENDOR.md`.
+| Step | Result (2026-11-28) |
+|------|---------------------|
+| Code on branch `feat/r1-followups-and-partial-config-xml` | deployed; image `mcp_for_1c-metadata-indexer` rebuilt |
+| Seed `:Fingerprint kind=partial_config_xml` | OK — 11320 ChildObjects, no Neo4j wipe |
+| `apply_changes --dry-run` + `METADATA_PARTIAL_CONFIG_XML=true` | **exit 0**, «изменений нет» |
+| Control | flag off → FULL on root digest change; flag on identical tree → no FULL |
+| Overlay УБД | **`METADATA_PARTIAL_CONFIG_XML=true`** on `metadata-indexer` (Contour one-shot inherits via extends + env) |
+
+Night canary: next `ai-contour.timer` (01:30). Expect incremental minutes when only ChildObjects/ConfigDumpInfo change; props-hash / unknown root XML / >300 owners still FULL. See `VENDOR.md`.
 
 ## Agent / toolchain (this machine)
 

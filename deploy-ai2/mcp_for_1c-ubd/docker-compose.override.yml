@@ -1,8 +1,8 @@
 # ai2-ubd: graph + query-builder. Do NOT attach to prod ai-stack_default here.
 # Vendor extras stay unused (BSL = bsl-indexer; help = separate MCP).
-# METADATA_PARTIAL_CONFIG_XML (opt-in incremental Configuration.xml ChildObjects
-# delta in apply_changes.py) is intentionally NOT set here: it stays false by
-# default, so any Configuration.xml change still means FULL (exit 3).
+# METADATA_PARTIAL_CONFIG_XML=true: canary after 2026-11-28 seed+dry-run on УБД
+# (snapshot in Neo4j; identical-tree dry-run exit 0; flag-off still FULL on root).
+# Roll back: remove the env line below (default false → Configuration.xml = FULL).
 services:
   qdrant:
     profiles: ["unused"]
@@ -78,6 +78,7 @@ services:
     mem_limit: 6g
     environment:
       - METADATA_MAX_ITERATIONS=1
+      - METADATA_PARTIAL_CONFIG_XML=true
 
 networks:
   default:

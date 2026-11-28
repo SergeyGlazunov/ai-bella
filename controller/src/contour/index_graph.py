@@ -268,8 +268,12 @@ def _job_identity(stage: str) -> tuple[str, str]:
 # container (back to the default 8 iterations and HostConfig.Memory=0). Keep
 # these in sync with deploy-ai2/mcp_for_1c-ubd/docker-compose.override.yml
 # (metadata-indexer); tests/test_ubd_overlay.py enforces it.
+#
+# Release 2: same trap for METADATA_PARTIAL_CONFIG_XML — inject into both
+# graph (apply_changes) and graph_full one-shots or the canary never runs.
 GRAPH_FULL_MAX_ITERATIONS = 1
 GRAPH_FULL_MEM_LIMIT = "6g"
+GRAPH_PARTIAL_CONFIG_XML = "true"
 
 
 def _build_override(
@@ -279,15 +283,25 @@ def _build_override(
     container_name: str,
     base_file: str,
 ) -> str:
-    extra = (
-        f"    mem_limit: {GRAPH_FULL_MEM_LIMIT}\n"
-        "    environment:\n"
-        "      - METADATA_FORCE_REINDEX=true\n"
-        "      - NEO4J_TIMEOUT_SEC=3600\n"
-        f"      - METADATA_MAX_ITERATIONS={GRAPH_FULL_MAX_ITERATIONS}\n"
-        if stage == "graph_full"
-        else '    entrypoint: ["python"]\n    command: ["/app/apply_changes.py"]\n'
+    partial_env = (
+        f"      - METADATA_PARTIAL_CONFIG_XML={GRAPH_PARTIAL_CONFIG_XML}\n"
     )
+    if stage == "graph_full":
+        extra = (
+            f"    mem_limit: {GRAPH_FULL_MEM_LIMIT}\n"
+            "    environment:\n"
+            "      - METADATA_FORCE_REINDEX=true\n"
+            "      - NEO4J_TIMEOUT_SEC=3600\n"
+            f"      - METADATA_MAX_ITERATIONS={GRAPH_FULL_MAX_ITERATIONS}\n"
+            f"{partial_env}"
+        )
+    else:
+        extra = (
+            '    entrypoint: ["python"]\n'
+            '    command: ["/app/apply_changes.py"]\n'
+            "    environment:\n"
+            f"{partial_env}"
+        )
     return (
         "services:\n"
         f"  {job_service}:\n"

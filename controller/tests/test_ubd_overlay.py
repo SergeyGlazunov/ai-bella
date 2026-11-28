@@ -98,6 +98,9 @@ def test_ubd_overlay_and_contour_override_inherit_max_iter_and_mem_limits():
     assert job_env["METADATA_MAX_ITERATIONS"] == _env(indexer)["METADATA_MAX_ITERATIONS"]
     assert job_env["METADATA_FORCE_REINDEX"] == "true"
     assert job_env["NEO4J_TIMEOUT_SEC"] == "3600"
+    assert job_env["METADATA_PARTIAL_CONFIG_XML"] == _env(indexer)[
+        "METADATA_PARTIAL_CONFIG_XML"
+    ]
     assert _mem_bytes(job["mem_limit"]) == indexer_mem
     assert 0 < _mem_bytes(job["mem_limit"]) <= 8 * 1024**3
 
@@ -106,6 +109,8 @@ def test_delta_one_shot_does_not_get_full_reindex_env():
     job = _one_shot("graph")
     assert "METADATA_FORCE_REINDEX" not in _env(job)
     assert "METADATA_MAX_ITERATIONS" not in _env(job)
+    # Release 2 canary: apply_changes one-shot must still see the flag.
+    assert _env(job)["METADATA_PARTIAL_CONFIG_XML"] == "true"
 
 
 def test_override_constants_match_overlay():
@@ -115,3 +120,6 @@ def test_override_constants_match_overlay():
         _env(indexer)["METADATA_MAX_ITERATIONS"])
     assert _mem_bytes(index_graph.GRAPH_FULL_MEM_LIMIT) == _mem_bytes(
         indexer["mem_limit"])
+    assert index_graph.GRAPH_PARTIAL_CONFIG_XML == _env(indexer)[
+        "METADATA_PARTIAL_CONFIG_XML"
+    ]
