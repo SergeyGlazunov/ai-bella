@@ -40,11 +40,12 @@ import json
 import logging
 import os
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Iterable, Optional
 
 from bsl_parser import classify_bsl_path
-from metadata_xml import KIND_BY_DIR
+from metadata_xml import KIND_BY_DIR, KIND_BY_ENG
 from progress_log import ProgressLogger
 
 log = logging.getLogger(__name__)
@@ -70,6 +71,93 @@ FP_MODE_STAT = "stat"
 FP_MODE_CONTENT = "content"
 
 _STAT_TRUTHY = ("1", "true", "yes", "y", "on")
+
+# ─── Релиз 2: opt-in дельта Configuration.xml ────────────────────────────
+#
+# METADATA_PARTIAL_CONFIG_XML (по умолчанию ВЫКЛЮЧЕН). Выключен — любая
+# правка корневых файлов (ROOT_KEY) = FULL, как и раньше. Включён —
+# Configuration.xml раскладывается на ChildObjects и «остальные свойства
+# корня»; инкрементально обрабатывается только дельта ChildObjects.
+PARTIAL_CONFIG_XML_ENV = "METADATA_PARTIAL_CONFIG_XML"
+
+# Узел :Fingerprint с последним принятым снимком Configuration.xml. Префикс
+# НЕ начинается с FP_CHUNK_PREFIX, поэтому write_stored не считает его
+# «лишним куском» и не удаляет.
+CONFIG_SNAPSHOT_KIND = "partial_config_xml"
+CONFIG_SNAPSHOT_VERSION = 1
+
+# Корневые XML, правка которых не требует переиндексации сама по себе:
+# Configuration.xml разбирается отдельно, ConfigDumpInfo.xml — служебный
+# список версий выгрузки (не содержит данных, которые читает индексатор).
+_CONFIG_FILE = "Configuration.xml"
+_CONFIG_DUMP_INFO_FILE = "ConfigDumpInfo.xml"
+
+
+def partial_config_xml_enabled(flag: Optional[bool] = None) -> bool:
+    """Явный флаг важнее env; без него — METADATA_PARTIAL_CONFIG_XML (false)."""
+    if flag is not None:
+        return bool(flag)
+    return os.environ.get(PARTIAL_CONFIG_XML_ENV, "").strip().lower() in _STAT_TRUTHY
+
+
+def _local(tag) -> str:
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _canon_props(el, parent_local: str, out: list) -> None:
+    """Канонический обход всего дерева, КРОМЕ Configuration/ChildObjects."""
+    name = _local(el.tag)
+    if name == "ChildObjects" and parent_local == "Configuration":
+        return
+    attrs = sorted((_local(k), v) for k, v in el.attrib.items())
+    out.append([name, attrs, (el.text or "").strip()])
+    out.append("(")
+    for ch in el:
+        _canon_props(ch, name, out)
+    out.append(")")
+
+
+def parse_configuration_xml(path) -> Optional[dict]:
+    """
+    Configuration.xml → `{"children": [[kind, name], …], "props_hash": sha256}`.
+
+    `children` — отсортированное множество пар (вид, имя) из ChildObjects;
+    `props_hash` — хеш всего остального (uuid, InternalInfo, Properties:
+    режим совместимости, языки, глобальные настройки…). None, если файл
+    не читается или не разбирается: вызывающий обязан трактовать это как FULL.
+    """
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError) as e:
+        log.warning("Configuration.xml не разобран (%s) — дельта невозможна", e)
+        return None
+    cfg = root if _local(root.tag) == "Configuration" else next(
+        (c for c in root if _local(c.tag) == "Configuration"), None)
+    if cfg is None:
+        return None
+    children = set()
+    for co in cfg:
+        if _local(co.tag) != "ChildObjects":
+            continue
+        for ch in co:
+            kind, name = _local(ch.tag), (ch.text or "").strip()
+            if kind and name:
+                children.add((kind, name))
+    canon: list = []
+    _canon_props(root, "", canon)
+    props_hash = hashlib.sha256(
+        json.dumps(canon, ensure_ascii=False, separators=(",", ":"))
+        .encode("utf-8")).hexdigest()
+    return {"children": sorted([k, n] for k, n in children),
+            "props_hash": props_hash}
+
+
+def child_owner_id(kind: str, name: str) -> Optional[str]:
+    """(Catalog, Контрагенты) → "Catalog.Контрагенты"; None для видов, которые
+    индексатор не читает (Language, Role, Subsystem…) — их дельта безвредна."""
+    if kind not in KIND_BY_ENG:
+        return None
+    return f"{KIND_BY_ENG[kind][1]}.{name}"
 
 
 def _fp_strict_from_env(strict: Optional[bool]) -> bool:
@@ -175,7 +263,8 @@ def is_upsertable(rel_path: str) -> bool:
 
 
 def scan_workspace(root: Path, keep_files: bool = False,
-                   strict: Optional[bool] = None
+                   strict: Optional[bool] = None,
+                   config_xml: Optional[bool] = None
                    ) -> tuple[dict[str, str], dict]:
     """
     Один обход дерева → отпечаток на каждого владельца.
@@ -191,6 +280,8 @@ def scan_workspace(root: Path, keep_files: bool = False,
     несопоставимо дешевле.
     """
     t0 = time.monotonic()
+    want_config = partial_config_xml_enabled(config_xml)
+    other_root: dict[str, str] = {}
     content_mode = _fp_strict_from_env(strict)
     mode = FP_MODE_CONTENT if content_mode else FP_MODE_STAT
     per_owner: dict[str, list[str]] = {}
@@ -250,6 +341,12 @@ def scan_workspace(root: Path, keep_files: bool = False,
                 line = f"{rel}\t{st.st_size}\t{st.st_mtime_ns}"
             global_lines[suffix].append(line)
 
+            # Релиз 2: корневые XML, кроме Configuration/ConfigDumpInfo, — это
+            # «неизвестные» файлы; их токены нужны, чтобы заметить правку.
+            if (want_config and owner == ROOT_KEY and suffix == ".xml"
+                    and rel not in (_CONFIG_FILE, _CONFIG_DUMP_INFO_FILE)):
+                other_root[rel] = line.split("\t", 1)[1]
+
             if owner is None:
                 skipped += 1
                 continue
@@ -279,6 +376,12 @@ def scan_workspace(root: Path, keep_files: bool = False,
         # PERF-8b: значения для ключей metadata_xml / bsl_source индексера.
         "global_digests": global_digests,
     }
+    if want_config:
+        snap = parse_configuration_xml(Path(root) / _CONFIG_FILE)
+        if snap is not None:
+            snap = {"v": CONFIG_SNAPSHOT_VERSION, **snap,
+                    "other_root": dict(sorted(other_root.items()))}
+        meta["config_snapshot"] = snap
     if keep_files:
         meta["files_by_owner"] = {
             owner: sorted(line.split("\t", 1)[0] for line in lines)
@@ -326,6 +429,9 @@ class ChangePlan:
         self.changed = changed
         self.removed = removed
         self.full_reindex_reason = reason
+        # Релиз 2: дельта ChildObjects, если план построен по снимку
+        # Configuration.xml (флаг METADATA_PARTIAL_CONFIG_XML). None — иначе.
+        self.config_delta: Optional[dict] = None
 
     @property
     def total(self) -> int:
@@ -342,6 +448,7 @@ class ChangePlan:
             "removed": sorted(self.removed),
             "total":   self.total,
             "full_reindex_reason": self.full_reindex_reason,
+            "config_delta": self.config_delta,
         }
 
     def summary(self) -> str:
@@ -353,8 +460,51 @@ class ChangePlan:
                 f"изменено {len(self.changed)}, удалено {len(self.removed)}")
 
 
+def _config_delta(current_config: Optional[dict], stored_config: Optional[dict],
+                  current: dict[str, str]):
+    """
+    Дельта Configuration.xml (только при включённом флаге).
+
+    Возвращает `(child_added, child_removed)` — множества id владельцев, либо
+    строку — причину полной переиндексации. Инкрементально можно, ТОЛЬКО если:
+    есть оба снимка, хеш остальных свойств корня и прочие корневые *.xml
+    не менялись, а дельта ChildObjects согласована с файлами выгрузки.
+    ConfigDumpInfo.xml в снимок не входит — его правка сама по себе не FULL.
+    """
+    if not current_config:
+        return "Configuration.xml текущей выгрузки не разобран — дельта невозможна"
+    if not stored_config:
+        return "снимка прошлой Configuration.xml в графе нет — дельта невозможна"
+    if current_config.get("props_hash") != stored_config.get("props_hash"):
+        return "изменились корневые свойства Configuration.xml (не ChildObjects)"
+    if (current_config.get("other_root") or {}) != (stored_config.get("other_root") or {}):
+        return "изменились прочие корневые XML вне белого списка"
+
+    def owners(snap):
+        out = {}
+        for kind, name in snap.get("children") or []:
+            oid = child_owner_id(kind, name)
+            if oid:
+                out[oid] = (kind, name)
+        return set(out)
+
+    now, was = owners(current_config), owners(stored_config)
+    child_added, child_removed = now - was, was - now
+    # Согласованность с файлами: иначе инкремент разойдётся с FULL.
+    for o in sorted(child_removed):
+        if o in current:
+            return f"{o} убран из ChildObjects, но его файлы остались в выгрузке"
+    for o in sorted(child_added):
+        if o not in current:
+            return f"{o} добавлен в ChildObjects, но его файлов в выгрузке нет"
+    return child_added, child_removed
+
+
 def build_plan(current: dict[str, str], stored: dict[str, str],
-               max_partial: int = 0) -> ChangePlan:
+               max_partial: int = 0, *,
+               current_config: Optional[dict] = None,
+               stored_config: Optional[dict] = None,
+               partial_config_xml: Optional[bool] = None) -> ChangePlan:
     """
     Сравнивает текущее состояние с сохранённым.
 
@@ -375,11 +525,29 @@ def build_plan(current: dict[str, str], stored: dict[str, str],
     removed = old_keys - cur_keys
     changed = {k for k in (cur_keys & old_keys) if current[k] != stored[k]}
 
+    config_delta = None
     if ROOT_KEY in (added | changed):
-        return ChangePlan(added, changed, removed,
-                          reason="изменились корневые файлы конфигурации")
+        if not partial_config_xml_enabled(partial_config_xml):
+            return ChangePlan(added, changed, removed,
+                              reason="изменились корневые файлы конфигурации")
+        # Релиз 2. Корень как единица не обрабатывается; вместо него —
+        # дельта ChildObjects, если все условия выполнены.
+        if ROOT_KEY in added:
+            return ChangePlan(added, changed, removed,
+                              reason="корневого состояния в графе не было")
+        delta = _config_delta(current_config, stored_config, current)
+        if isinstance(delta, str):
+            return ChangePlan(added, changed, removed, reason=delta)
+        child_added, child_removed = delta
+        changed.discard(ROOT_KEY)
+        added |= child_added
+        changed -= child_added
+        removed |= child_removed
+        config_delta = {"added": sorted(child_added),
+                        "removed": sorted(child_removed)}
 
     plan = ChangePlan(added, changed, removed)
+    plan.config_delta = config_delta
     if max_partial and plan.total > max_partial:
         plan.full_reindex_reason = (
             f"изменилось {plan.total} единиц при пороге {max_partial} — "
@@ -459,8 +627,40 @@ def read_stored(neo) -> dict[str, str]:
     return out
 
 
+READ_CONFIG_SNAPSHOT_CYPHER = """
+MATCH (n:Fingerprint {kind: $kind})
+RETURN n.data AS data
+"""
+
+
+def read_config_snapshot(neo) -> Optional[dict]:
+    """Последний принятый снимок Configuration.xml или None (нет/битый)."""
+    rows = neo.rows(READ_CONFIG_SNAPSHOT_CYPHER, {"kind": CONFIG_SNAPSHOT_KIND})
+    for r in rows or []:
+        raw = r.get("data")
+        if not raw:
+            continue
+        try:
+            snap = json.loads(raw)
+        except (ValueError, TypeError) as e:
+            log.warning("Снимок Configuration.xml не читается (%s) — "
+                        "дельта невозможна, потребуется FULL", e)
+            return None
+        if isinstance(snap, dict) and snap.get("v") == CONFIG_SNAPSHOT_VERSION:
+            return snap
+        return None
+    return None
+
+
+def write_config_snapshot(neo, snapshot: dict) -> None:
+    payload = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"),
+                         sort_keys=True)
+    neo.rows(WRITE_CHUNK_CYPHER, {"kind": CONFIG_SNAPSHOT_KIND, "data": payload})
+
+
 def write_stored(neo, digests: dict[str, str],
-                 chunk_size: int = FP_CHUNK_SIZE) -> dict:
+                 chunk_size: int = FP_CHUNK_SIZE,
+                 config_snapshot: Optional[dict] = None) -> dict:
     """
     Сохраняет весь набор отпечатков. Возвращает статистику записи.
 
@@ -489,6 +689,11 @@ def write_stored(neo, digests: dict[str, str],
                     {"prefix": FP_CHUNK_PREFIX, "keep": kept})
     if rows:
         dropped = rows[0].get("dropped") or 0
+
+    # Релиз 2: снимок Configuration.xml пишется тем же шагом, что и набор —
+    # одна «точка принятия» состояния. None (флаг выключен) — ничего не трогаем.
+    if config_snapshot is not None:
+        write_config_snapshot(neo, config_snapshot)
 
     return {"sent": len(keys), "written": len(keys),
             "chunks": written_chunks, "dropped_chunks": dropped,

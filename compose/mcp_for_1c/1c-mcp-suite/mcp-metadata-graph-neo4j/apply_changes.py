@@ -55,20 +55,21 @@ from incremental import (                               # noqa: E402
 )
 from partial_fingerprint import (                       # noqa: E402
     FP_MODE_CONTENT, FP_MODE_STAT, _fp_strict_from_env,
-    build_plan, dependent_owners, is_upsertable, read_stored, scan_workspace,
-    stale_debt, write_stored,
+    build_plan, dependent_owners, is_upsertable, partial_config_xml_enabled,
+    read_config_snapshot, read_stored, scan_workspace, stale_debt,
+    write_stored, ROOT_KEY,
 )
 from progress_log import ProgressLogger, human_sec      # noqa: E402
 
 # FIX-27: после точечного обновления проверяем не шаг, а результат.
 try:
     from graph_integrity import (
-        HAS_METHOD_COUNT_CYPHER, log_ownership, ownership_report,
+        HAS_METHOD_COUNT_CYPHER, STATE_OK, log_ownership, ownership_report,
     )
 except ImportError:  # pragma: no cover — путь только для локального запуска
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from graph_integrity import (
-        HAS_METHOD_COUNT_CYPHER, log_ownership, ownership_report,
+        HAS_METHOD_COUNT_CYPHER, STATE_OK, log_ownership, ownership_report,
     )
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -151,16 +152,33 @@ def main() -> int:
         log.error("Neo4j не отвечает: %s", e)
         return 2
 
+    # Релиз 2: opt-in дельта Configuration.xml. Выключен (дефолт) — ни один
+    # путь ниже не меняется.
+    cfg_flag = partial_config_xml_enabled()
+
     log.info("Обходим выгрузку: %s", src)
     strict = _fp_strict_from_env(None)
-    current, meta = scan_workspace(src, keep_files=True, strict=strict)
+    current, meta = scan_workspace(src, keep_files=True, strict=strict,
+                                   config_xml=cfg_flag)
     files_by_owner = meta["files_by_owner"]
     log.info("  ✓ единиц %d, файлов %d, за %s",
              meta["owners"], meta["files"], human_sec(meta["elapsed_sec"]))
 
     stored = read_stored(neo)
-    plan = build_plan(current, stored, max_partial=args.max_partial)
+    if cfg_flag:
+        config_snapshot = meta.get("config_snapshot")
+        stored_config = read_config_snapshot(neo)
+        plan = build_plan(current, stored, max_partial=args.max_partial,
+                          current_config=config_snapshot,
+                          stored_config=stored_config,
+                          partial_config_xml=True)
+    else:
+        config_snapshot = stored_config = None
+        plan = build_plan(current, stored, max_partial=args.max_partial)
     log.info("ИТОГ: %s", plan.summary())
+    if plan.config_delta:
+        log.info("  Configuration.xml: ChildObjects +%d / -%d",
+                 len(plan.config_delta["added"]), len(plan.config_delta["removed"]))
 
     if plan.full_reindex_reason:
         log.warning("")
@@ -171,7 +189,15 @@ def main() -> int:
                     "metadata-indexer")
         return 3
 
-    if plan.total == 0:
+    # Флаг включён: корневые файлы могли измениться без реальных владельцев
+    # (ConfigDumpInfo.xml) либо снимка в графе ещё нет — тогда принимаем
+    # состояние, иначе каждый прогон видел бы «изменился корень».
+    refresh_state = bool(
+        cfg_flag and config_snapshot is not None and (
+            stored_config != config_snapshot
+            or stored.get(ROOT_KEY) != current.get(ROOT_KEY)))
+
+    if plan.total == 0 and not refresh_state:
         log.info("Делать нечего.")
         return 0
 
@@ -206,12 +232,22 @@ def main() -> int:
         return 0
 
     # ─ Удаления ─
+    removed_children = set((plan.config_delta or {}).get("removed") or [])
     for owner in sorted(plan.removed):
         try:
             if _is_module(owner):
                 _clear_module_code_slice(neo, owner)
             else:
                 _clear_meta_object_slice(neo, owner)
+            if owner in removed_children:
+                # Релиз 2: объект убран из ChildObjects целиком. Общий модуль
+                # (owner == и модуль, и :MetadataObject) выше снёс только код —
+                # без среза остался бы осиротевший узел метаданных; для
+                # прочих видов вторым заходом добиваем Callable по module_id.
+                if _is_module(owner):
+                    _clear_meta_object_slice(neo, owner)
+                else:
+                    _clear_module_code_slice(neo, owner)
             log.info("  удалено: %s", owner)
         except Exception as e:
             log.error("  ✗ удаление %s: %s", owner, e)
@@ -258,7 +294,9 @@ def main() -> int:
     # Состояние пишем ТОЛЬКО после успешного применения. Иначе при сбое
     # посреди прогона отпечатки сказали бы «всё обновлено», а часть единиц
     # осталась бы старой — и разойтись это могло бы надолго.
-    res = write_stored(neo, current)
+    # Флаг включён — тем же шагом принимаем и снимок Configuration.xml.
+    res = write_stored(neo, current,
+                       config_snapshot=config_snapshot if cfg_flag else None)
     log.info("Состояние сохранено: %d отпечатков в %d кусках",
              res["written"], res["chunks"])
 
@@ -297,7 +335,15 @@ def main() -> int:
     # дней в состоянии «всё хорошо».
     log.info("")
     log.info("Проверка целостности:")
-    log_ownership(_ownership(neo), log)
+    report = _ownership(neo)
+    log_ownership(report, log)
+    if cfg_flag and report.get("state") != STATE_OK:
+        # Релиз 2: дельта ChildObjects двигает слой 1 и код вместе; если после
+        # неё владение не «ok» — молчаливый 0 спрятал бы разрушенный граф.
+        # Код 3 = нужен FULL (тот же контракт, что у full_reindex_reason).
+        log.error("Владение кодом после частичного применения: %s — "
+                  "нужна полная переиндексация (exit 3).", report.get("state"))
+        return 3
 
     debt = stale_debt(neo)
     limit = int(os.environ.get("METADATA_STALE_DEBT_LIMIT", DEFAULT_DEBT_LIMIT))

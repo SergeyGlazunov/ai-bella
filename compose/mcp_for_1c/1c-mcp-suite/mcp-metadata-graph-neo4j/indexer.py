@@ -467,7 +467,12 @@ def _seed_partial_state(neo, src_dir, fp_strict) -> None:
     try:
         partial_digests, partial_meta = scan_workspace(
             src_dir, strict=fp_strict)
-        seed = write_stored(neo, partial_digests)
+        # Релиз 2: при METADATA_PARTIAL_CONFIG_XML=true meta несёт снимок
+        # Configuration.xml — без него первая же правка корня после FULL
+        # снова давала бы exit 3. Флаг выключен → snapshot None → no-op.
+        snap = partial_meta.get("config_snapshot")
+        seed = (write_stored(neo, partial_digests, config_snapshot=snap)
+                if snap is not None else write_stored(neo, partial_digests))
         log.info("Частичные отпечатки сохранены: %d владельцев в %d кусках "
                  "(режим %s) — следующий прогон может быть частичным",
                  len(partial_digests), seed.get("chunks", 0),

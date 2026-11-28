@@ -1,5 +1,8 @@
 # ai2-ubd: graph + query-builder. Do NOT attach to prod ai-stack_default here.
 # Vendor extras stay unused (BSL = bsl-indexer; help = separate MCP).
+# METADATA_PARTIAL_CONFIG_XML (opt-in incremental Configuration.xml ChildObjects
+# delta in apply_changes.py) is intentionally NOT set here: it stays false by
+# default, so any Configuration.xml change still means FULL (exit 3).
 services:
   qdrant:
     profiles: ["unused"]
