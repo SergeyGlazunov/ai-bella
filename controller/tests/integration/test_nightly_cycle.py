@@ -5,6 +5,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from contour.config import enabled_databases
 from contour.lock import MemoryBackend
 from contour.reconcile import RuntimePaths, reconcile
 
@@ -91,7 +92,7 @@ def test_reconcile_v2_runs_all_enabled_profiles_in_config_order(
         database_runner=runner,
     )
     assert result == "success"
-    assert runner.seen == ["ubd", "kb", "klon_opl"]
+    assert runner.seen == list(enabled_databases(cfg).keys())
 
 
 def test_package_intake_then_pipeline_for_kb(tmp_path: Path):

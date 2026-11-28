@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 import yaml
 
-from contour.config import load_config
+from contour.config import enabled_databases, load_config
 from contour.db import init_db
 from contour.lock import MemoryBackend
 from contour.reconcile import RuntimePaths, aggregate_database_results, reconcile
@@ -19,6 +19,11 @@ from contour.state import StateStore
 
 EXAMPLE = Path(__file__).resolve().parents[2] / "contour.example.yaml"
 VLAD = ZoneInfo("Asia/Vladivostok")
+
+
+def _enabled_order(cfg) -> list[str]:
+    """YAML key order of enabled databases — not a hard-coded ubd-first list."""
+    return list(enabled_databases(cfg).keys())
 
 
 def _in_window() -> datetime:
@@ -86,7 +91,7 @@ def test_v2_preserves_config_order(tmp_path: Path):
         database_runner=runner,
     )
     assert result == "success"
-    assert runner.seen == ["ubd", "kb", "klon_opl"]
+    assert runner.seen == _enabled_order(cfg)
 
 
 def test_disabled_database_is_skipped(tmp_path: Path):
@@ -107,7 +112,7 @@ def test_disabled_database_is_skipped(tmp_path: Path):
         database_runner=runner,
     )
     assert result == "success"
-    assert runner.seen == ["ubd", "klon_opl"]
+    assert runner.seen == _enabled_order(cfg)
     assert "kb" not in runner.seen
 
 
@@ -167,7 +172,7 @@ def test_v2_failed_kb_does_not_mask_aggregate(tmp_path: Path):
         database_runner=runner,
     )
     assert result == "failed"
-    assert runner.seen == ["ubd", "kb", "klon_opl"]
+    assert runner.seen == _enabled_order(cfg)
 
 
 def test_v2_runtime_paths_prefer_cfg_runtime_when_cli_defaults_absent(tmp_path: Path):
@@ -417,7 +422,7 @@ def test_failed_kb_does_not_block_opl(tmp_path: Path):
         database_runner=runner,
     )
     assert result == "failed"
-    assert runner.seen == ["ubd", "kb", "klon_opl"]
+    assert runner.seen == _enabled_order(cfg)
 
 
 def test_legacy_reap_ignores_kb_jobs(tmp_path: Path):
@@ -508,7 +513,7 @@ def test_pipeline_error_continues_next_database(tmp_path: Path):
         database_runner=boom,
     )
     assert result == "failed"
-    assert seen == ["ubd", "kb", "klon_opl"]
+    assert seen == _enabled_order(cfg)
     conn = init_db(str(tmp_path / "state.db"))
     kb = conn.execute(
         "SELECT result, message FROM runs WHERE database='kb'"
@@ -676,9 +681,10 @@ def test_empty_samples_warning_is_visible():
         def check_deletion(self, path: str) -> None:
             self.seen.append(path)
 
+    # Probeable XML must be Kind/Name.xml (see is_probeable_metadata_xml).
     samples = Samples(
         bsl_paths=[],
-        xml_paths=["a.xml"],
+        xml_paths=["Catalogs/Sample.xml"],
         deletions=[],
         integrity_unknown=False,
     )
@@ -689,7 +695,7 @@ def test_empty_samples_warning_is_visible():
         type("P", (), {"code_index": code, "graph": graph})(),
         required_layers=("code_index", "graph"),
     )
-    assert graph.seen == ["a.xml"]
+    assert graph.seen == ["Catalogs/Sample.xml"]
     assert code.seen == []
     assert any(EMPTY_LAYER_SAMPLE_WARNING in item for item in warnings)
 
