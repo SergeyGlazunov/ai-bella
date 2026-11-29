@@ -1,6 +1,6 @@
 ﻿# STATUS
 
-**Updated:** 2026-11-28  
+**Updated:** 2026-11-29  
 **Repo:** https://github.com/SergeyGlazunov/ai-bella  
 **Stand:** ADM-SAPHX-TECH — contour owns index/publish (`ai-contour.timer` enabled)
 
@@ -47,17 +47,26 @@ Stand night **2026-11-26/27** (`ai-contour.service` 01:30→02:58, exit 0):
 
 `graph_full_needed` and `reads_closed:*` cleared after publish. Orphaned kb run 154 auto-closed by `reconcile_orphaned_runs`.
 
-## Release 2 (canary on stand)
+## Release 2 (canary — passed)
 
-| Step | Result (2026-11-28) |
-|------|---------------------|
-| Code on branch `feat/r1-followups-and-partial-config-xml` | deployed; image `mcp_for_1c-metadata-indexer` rebuilt |
+Prep **2026-11-28** (day):
+
+| Step | Result |
+|------|--------|
+| Deploy + rebuild `metadata-indexer` | OK |
 | Seed `:Fingerprint kind=partial_config_xml` | OK — 11320 ChildObjects, no Neo4j wipe |
-| `apply_changes --dry-run` + `METADATA_PARTIAL_CONFIG_XML=true` | **exit 0**, «изменений нет» |
-| Control | flag off → FULL on root digest change; flag on identical tree → no FULL |
-| Overlay УБД | **`METADATA_PARTIAL_CONFIG_XML=true`** on `metadata-indexer` (Contour one-shot inherits via extends + env) |
+| `apply_changes --dry-run` + flag on | **exit 0** |
+| Overlay + Contour inject | `METADATA_PARTIAL_CONFIG_XML=true` |
 
-Night canary: next `ai-contour.timer` (01:30). Expect incremental minutes when only ChildObjects/ConfigDumpInfo change; props-hash / unknown root XML / >300 owners still FULL. See `VENDOR.md`.
+Night **2026-11-28/29** (`ai-contour.service` 01:30→01:33, exit 0, ~3 min wall):
+
+| DB | Run | Result |
+|----|-----|--------|
+| kb | 185 | `published` — `bsl_index` ok; **`graph` exit 0** (no FULL; previously exit 3→FULL) |
+| klon_opl | 186 | `deferred` (no package) |
+| ubd | 187 | `deferred` (`already published`) |
+
+Before flag (e.g. night 27/28): kb/ubd still `graph` exit 3 → `graph_full`. After flag: kb incremental path works. UBD will exercise ChildObjects delta on the next real `Configuration.xml` commit. See `VENDOR.md`.
 
 ## Agent / toolchain (this machine)
 
@@ -72,11 +81,9 @@ Night canary: next `ai-contour.timer` (01:30). Expect incremental minutes when o
 
 1. Vendor provenance for `compose/mcp_for_1c` / `compose/bsl-indexer` incomplete — see [README.md](README.md) § Vendor.
 2. Live secrets stay on disk (gitignored); not in Git.
-3. Live `ai2-neo4j` still `Memory=8g` (template overlay `4g`) — recreate deferred (short graph MCP downtime).
-4. Canary for `METADATA_PARTIAL_CONFIG_XML=true` deferred (needs dry-run + night; avoid daytime FULL).
+3. Optional: raise `METADATA_MAX_ITERATIONS` to 2–3 only after peak-RSS proof on green nights.
 
 ## Next action
 
 1. Keep Windows `UBD Config Sync` **Disabled**; exporters package-only.
-2. After night: `journalctl -u ai-contour.service --since 01:00` + `contour status`.
-3. When free: dry-run / canary Release 2 on УБД (flag stays false until then).
+2. After night: `journalctl -u ai-contour.service --since 01:00` + `contour status` (watch УБД when `Configuration.xml` changes).
