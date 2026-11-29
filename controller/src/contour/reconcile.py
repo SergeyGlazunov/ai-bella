@@ -24,7 +24,11 @@ from contour.index_graph import (
     set_graph_full_needed,
 )
 from contour.lock import acquire
-from contour.schedule import duration_warn_seconds, may_write
+from contour.schedule import (
+    duration_warn_seconds,
+    may_write,
+    seconds_until_observe_deadline,
+)
 from contour.runtime_policy import DEFAULT_RUNTIME_POLICY, WriterStillAlive
 from contour.state import StateStore, _utc_now
 from contour.verify import SubprocessGitDiffRunner
@@ -75,8 +79,56 @@ def aggregate_database_results(results: Sequence[tuple[str, str]]) -> str:
     return "success"
 
 
+def _reads_still_closed_lines(
+    conn: sqlite3.Connection, name: str, *, cfg=None, docker=None
+) -> list[str]:
+    """Explicit warning when read-window flags (or the graph MCP) were left behind."""
+    db = None
+    if cfg is not None:
+        db = (getattr(cfg, "databases", None) or {}).get(name)
+    layers = list(db.required_layers) if db is not None else ["code_index", "graph"]
+    lines: list[str] = []
+    for layer in ("code_index", "graph"):
+        if layer not in layers:
+            continue
+        if get_meta(conn, f"reads_closed:{name}:{layer}") != "1":
+            continue
+        if db is not None:
+            container = (
+                db.services.graph_mcp if layer == "graph" else db.services.bsl_container
+            )
+        else:
+            container = "?"
+        lines.append(
+            f"  ! {name}: reads_closed flag still set for layer {layer} "
+            f"(service {container}); restore with: "
+            f"contour open --database {name} --force"
+        )
+    if db is not None and docker is not None and "graph" in layers:
+        container = db.services.graph_mcp
+        try:
+            status = (
+                docker.run(
+                    ["docker", "inspect", "-f", "{{.State.Status}}", container]
+                ).stdout
+                or ""
+            ).strip()
+        except Exception:
+            status = ""
+        if status and status != "running":
+            lines.append(
+                f"  ! {name}: graph MCP {container} is {status}; restore with: "
+                f"docker start {container} (or contour open --database {name} --force)"
+            )
+    return lines
+
+
 def format_nightly_alert(
-    conn: sqlite3.Connection, outcomes: Sequence[tuple[str, str]]
+    conn: sqlite3.Connection,
+    outcomes: Sequence[tuple[str, str]],
+    *,
+    cfg=None,
+    docker=None,
 ) -> str:
     """One actionable alert body: database, stage, revision, reason, log_path."""
     lines: list[str] = ["contour nightly aggregate:"]
@@ -107,6 +159,19 @@ def format_nightly_alert(
                 """,
                 (name, int(run["id"])),
             ).fetchone()
+        if job is None and status in {"deferred", "failed"}:
+            # The latest run is often a bare deferral record; surface the real
+            # log of the most recent failed/stopped writer job (e.g. graph_full
+            # stopped at the observe deadline) instead of "(log unavailable)".
+            job = conn.execute(
+                """
+                SELECT stage, log_path FROM jobs
+                WHERE database = ? AND status = 'failed'
+                  AND log_path IS NOT NULL AND log_path != ''
+                ORDER BY id DESC LIMIT 1
+                """,
+                (name,),
+            ).fetchone()
         reason = (run["message"] if run is not None else None) or (
             row["detail"] if row is not None else None
         ) or status
@@ -128,6 +193,9 @@ def format_nightly_alert(
         lines.append(
             f"- {name}: stage={stage} revision={revision} "
             f"result={status} reason={reason} log={log_path}"
+        )
+        lines.extend(
+            _reads_still_closed_lines(conn, name, cfg=cfg, docker=docker)
         )
     if len(lines) == 1:
         lines.append("- (no failed/deferred databases)")
@@ -396,6 +464,32 @@ def _runtime_observe_cap(cfg) -> float | None:
     return getattr(runtime, "writer_max_observe_seconds", None)
 
 
+def effective_observe_cap(
+    cfg, now: datetime, *, force_window: bool = False
+) -> float | None:
+    """Observation cap for one writer stage.
+
+    ``force_window``: only ``runtime.writer_max_observe_seconds`` applies (a
+    manual daytime run is not killed by a morning ``observe_deadline``).
+    Otherwise ``min(writer_max, max(60, seconds_until_observe_deadline))``;
+    ``0.0`` once the deadline has passed (defer before starting).
+    """
+    writer_max = _runtime_observe_cap(cfg)
+    if force_window:
+        return writer_max
+    remaining = seconds_until_observe_deadline(now, cfg)
+    if remaining is None:
+        return writer_max
+    if remaining <= 0:
+        return 0.0
+    base = (
+        float(writer_max)
+        if writer_max is not None
+        else float(DEFAULT_RUNTIME_POLICY.writer_max_observe_seconds)
+    )
+    return min(base, max(60.0, remaining))
+
+
 def _preflight_free_space(cfg) -> None:
     """Refuse heavy update work when free space under runtime.root is low."""
     from contour import maintenance
@@ -465,6 +559,8 @@ def _default_v2_database_runner(
     send=None,
     may_write=None,
     watch_reload=None,
+    observe_cap: float | None = None,
+    observe_cap_fn: Callable[[], float | None] | None = None,
     **kwargs,
 ) -> str:
     """Production path: package/git source → ReadController → pipeline."""
@@ -717,7 +813,10 @@ def _default_v2_database_runner(
         docker_runner=docker,
         may_write=may_write,
         logs_path=logs_path,
-        observe_cap=_runtime_observe_cap(cfg),
+        observe_cap=(
+            observe_cap if observe_cap is not None else _runtime_observe_cap(cfg)
+        ),
+        observe_cap_fn=observe_cap_fn,
         on_observe=_on_observe,
     )
     result = run_database_pipeline(
@@ -1552,6 +1651,23 @@ def _reconcile_v2_locked(
             _safe_send(send, cfg, block)
             outcomes.append((db.name, "deferred"))
             continue
+        def _cap_now() -> float | None:
+            return effective_observe_cap(cfg, clock(), force_window=force_window)
+
+        observe_cap = _cap_now()
+        if observe_cap is not None and observe_cap <= 0:
+            message = (
+                f"{db.name}: observe deadline "
+                f"({cfg.schedule.observe_deadline}) passed; not starting writer"
+            )
+            try:
+                run_id = state.start_run(db.name, "(pending)")
+                state.finish_run(run_id, "deferred", message)
+            except Exception:
+                pass
+            _safe_send(send, cfg, message)
+            outcomes.append((db.name, "deferred"))
+            continue
         try:
             db_docker = _docker_for_database(db, docker)
             # Always profile-scoped; never fall back to another database's reload.
@@ -1563,6 +1679,8 @@ def _reconcile_v2_locked(
                 state=state,
                 docker=db_docker,
                 send=send,
+                observe_cap=observe_cap,
+                observe_cap_fn=_cap_now,
                 may_write=_fresh_may_write,
                 timer=timer,
                 measure=measure,
@@ -1592,7 +1710,11 @@ def _reconcile_v2_locked(
 
     aggregate = aggregate_database_results(outcomes)
     if aggregate != "success":
-        _safe_send(send, cfg, format_nightly_alert(conn, outcomes))
+        _safe_send(
+            send,
+            cfg,
+            format_nightly_alert(conn, outcomes, cfg=cfg, docker=docker),
+        )
     _persist_alert_delivery_note(cfg, conn)
     return aggregate
 

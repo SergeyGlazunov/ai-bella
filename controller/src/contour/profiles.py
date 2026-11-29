@@ -173,12 +173,18 @@ def run_required_layers(
     full_needed: bool = False,
     logs_path: str | None = None,
     observe_cap: float | None = None,
+    observe_cap_fn: Callable[[], float | None] | None = None,
     on_observe=None,
     on_layer_start: Callable[[str], None] | None = None,
     on_layer_result: Callable[[LayerResult], None] | None = None,
     on_layer_error: Callable[[str, BaseException], None] | None = None,
 ) -> list[LayerResult]:
-    """Run required layers in order, or fail if a required layer is skipped."""
+    """Run required layers in order, or fail if a required layer is skipped.
+
+    ``observe_cap_fn`` (when given) is re-evaluated before each layer so the
+    observe deadline shrinks the budget of later layers; a non-positive cap
+    means the deadline has already passed and the layer is not started.
+    """
     profile = profile_from_config(database)
     selected = tuple(only_layers) if only_layers is not None else profile.required_layers
     missing = [layer for layer in profile.required_layers if layer not in selected]
@@ -203,6 +209,18 @@ def run_required_layers(
                 if on_layer_error is not None:
                     on_layer_error(layer, exc)
                 raise exc
+        layer_cap = observe_cap_fn() if observe_cap_fn is not None else observe_cap
+        if layer_cap is not None and layer_cap <= 0:
+            from contour.runtime_policy import WriterStillAlive
+
+            exc = WriterStillAlive(
+                f"observe deadline passed before starting {layer}"
+            )
+            if on_layer_start is not None:
+                on_layer_start(layer)
+            if on_layer_error is not None:
+                on_layer_error(layer, exc)
+            raise exc
         if on_layer_start is not None:
             on_layer_start(layer)
         try:
@@ -214,7 +232,7 @@ def run_required_layers(
                     conn,
                     runner=runner,
                     may_write=may_write,
-                    observe_cap=observe_cap,
+                    observe_cap=layer_cap,
                     on_observe=on_observe,
                 )
             elif layer == "graph":
@@ -227,7 +245,7 @@ def run_required_layers(
                     may_write=may_write,
                     full_needed=full_needed,
                     logs_path=logs_path,
-                    observe_cap=observe_cap,
+                    observe_cap=layer_cap,
                     on_observe=on_observe,
                 )
             else:  # pragma: no cover - guarded by profile_from_config

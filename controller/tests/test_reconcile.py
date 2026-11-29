@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 import json
 
@@ -641,3 +642,236 @@ def test_reconcile_orphaned_runs_uses_injected_now_and_is_scoped(tmp_path: Path)
         assert reconcile_orphaned_runs(conn, "ubd") == []
     finally:
         conn.close()
+
+
+# --- Release 1 stage 3: observe deadline, -15 jobs, alert content ----------------
+
+
+def _cfg_with_observe(tmp_path: Path, *, deadline: str | None, writer_max=21600.0):
+    from dataclasses import replace
+
+    from test_reconcile_multidb import _v2_config
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    cfg = _v2_config(tmp_path)
+    return replace(
+        cfg,
+        schedule=replace(cfg.schedule, observe_deadline=deadline),
+        runtime=replace(cfg.runtime, writer_max_observe_seconds=writer_max),
+    )
+
+
+def test_reap_and_alert_treat_exit_minus_15_and_docker_signals_as_finished(
+    tmp_path: Path,
+):
+    from test_reconcile_multidb import ScriptedDocker, _v2_config
+
+    from contour.reconcile import (
+        format_nightly_alert,
+        reap_database_jobs,
+        writer_blocks_database,
+    )
+    from contour.state import StateStore
+
+    cfg = _v2_config(tmp_path)
+    ubd = cfg.databases["ubd"]
+    conn = init_db(str(tmp_path / "state.db"))
+    try:
+        state = StateStore(conn)
+        state.register_database("ubd", "git")
+        run_id = state.start_run("ubd", "r1")
+        state.finish_run(run_id, "deferred", "writer stopped at observe deadline")
+        for idx, code in enumerate((-15, 143, 137, None)):
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                  database, run_id, stage, status, container_id, started_at,
+                  finished_at, exit_code, log_path
+                ) VALUES ('ubd', ?, 'graph_full', 'failed', ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    f"cid-{idx}",
+                    "2026-11-26T01:00:00Z",
+                    "2026-11-26T02:00:00Z",
+                    code,
+                    f"/logs/job-{idx}.log",
+                ),
+            )
+        conn.commit()
+        docker = ScriptedDocker(inspect_status="running")  # nothing may be inspected
+        assert reap_database_jobs(conn, "ubd", docker) == "idle"
+        assert writer_blocks_database(
+            conn, ubd, list(cfg.databases.values()), docker
+        ) is None
+        text = format_nightly_alert(conn, [("ubd", "deferred")])
+        assert "/logs/job-3.log" in text
+        assert "(log unavailable)" not in text
+    finally:
+        conn.close()
+
+
+def test_reconcile_caps_observe_by_deadline_and_attaches_log_to_alert(tmp_path: Path):
+    from test_reconcile_multidb import PingDocker, VLAD
+
+    from contour.runtime_policy import WriterStillAlive
+
+    cfg = _cfg_with_observe(tmp_path, deadline="06:30")
+    seen: dict[str, object] = {}
+    alerts: list[str] = []
+
+    def runner(database, *, cfg, conn, state, observe_cap=None, **kwargs):
+        seen["cap"] = observe_cap
+        seen["fn"] = kwargs.get("observe_cap_fn")
+        run_id = state.start_run(database.name, "r1")
+        conn.execute(
+            """
+            INSERT INTO jobs (
+              database, run_id, stage, status, container_id, started_at,
+              finished_at, exit_code, log_path
+            ) VALUES (?, ?, 'graph_full', 'failed', 'cid-full', ?, ?, -15, ?)
+            """,
+            (
+                database.name,
+                run_id,
+                "2026-09-20T01:40:00Z",
+                "2026-09-20T05:30:00Z",
+                "/srv/logs/contour-graph-full.log",
+            ),
+        )
+        conn.commit()
+        state.finish_run(run_id, "deferred", "graph_full stopped at observe deadline")
+        raise WriterStillAlive("observation budget exceeded")
+
+    result = reconcile(
+        cfg,
+        timer=False,
+        measure=False,
+        now=datetime(2026, 9, 20, 5, 30, tzinfo=VLAD),
+        paths=RuntimePaths(
+            db_path=str(tmp_path / "state.db"),
+            lock_path=str(tmp_path / "sync.lock"),
+        ),
+        lock_backend=MemoryBackend(),
+        docker=PingDocker(),
+        database="ubd",
+        database_runner=runner,
+        alert_send=lambda _cfg, msg: alerts.append(msg),
+    )
+    assert result == "deferred"
+    assert seen["cap"] is not None and seen["cap"] <= 3600
+    assert callable(seen["fn"])
+    joined = "\n".join(alerts)
+    assert "/srv/logs/contour-graph-full.log" in joined
+    assert "(log unavailable)" not in joined
+
+
+def test_reconcile_defers_before_start_when_observe_deadline_passed(tmp_path: Path):
+    from test_reconcile_multidb import PingDocker, VLAD
+
+    started: list[str] = []
+    alerts: list[str] = []
+    # Deadline inside the write window (03:00) and already passed at 03:05.
+    cfg = _cfg_with_observe(tmp_path, deadline="03:00")
+    result = reconcile(
+        cfg,
+        timer=False,
+        measure=False,
+        now=datetime(2026, 9, 20, 3, 5, tzinfo=VLAD),
+        paths=RuntimePaths(
+            db_path=str(tmp_path / "state.db"),
+            lock_path=str(tmp_path / "sync.lock"),
+        ),
+        lock_backend=MemoryBackend(),
+        docker=PingDocker(),
+        database="ubd",
+        database_runner=lambda db, **k: started.append(db.name) or "success",
+        alert_send=lambda _cfg, msg: alerts.append(msg),
+    )
+    assert result == "deferred"
+    assert started == []
+    assert any("observe deadline" in a for a in alerts)
+
+
+def test_force_window_ignores_observe_deadline(tmp_path: Path):
+    from test_reconcile_multidb import PingDocker, VLAD
+
+    cfg = _cfg_with_observe(tmp_path, deadline="07:00", writer_max=21600.0)
+    caps: list[object] = []
+
+    def runner(database, *, cfg, conn, state, observe_cap=None, **kwargs):
+        caps.append(observe_cap)
+        return "success"
+
+    result = reconcile(
+        cfg,
+        timer=False,
+        measure=False,
+        force_window=True,
+        now=datetime(2026, 9, 20, 12, 0, tzinfo=VLAD),
+        paths=RuntimePaths(
+            db_path=str(tmp_path / "state.db"),
+            lock_path=str(tmp_path / "sync.lock"),
+        ),
+        lock_backend=MemoryBackend(),
+        docker=PingDocker(),
+        database="ubd",
+        database_runner=runner,
+    )
+    assert result == "success"
+    assert caps == [21600.0]
+
+
+def test_effective_observe_cap_table(tmp_path: Path):
+    from test_reconcile_multidb import VLAD
+
+    from contour.reconcile import effective_observe_cap
+
+    cfg = _cfg_with_observe(tmp_path, deadline="07:00", writer_max=21600.0)
+    at = lambda h, m=0: datetime(2026, 9, 20, h, m, tzinfo=VLAD)  # noqa: E731
+    assert effective_observe_cap(cfg, at(1, 50)) == 18600.0
+    assert effective_observe_cap(cfg, at(5, 0)) == 7200.0
+    assert effective_observe_cap(cfg, at(6, 59)) == 60.0
+    assert effective_observe_cap(cfg, at(7, 5)) == 0.0
+    assert effective_observe_cap(cfg, at(7, 5), force_window=True) == 21600.0
+    no_deadline = _cfg_with_observe(
+        tmp_path / "second", deadline=None, writer_max=None
+    )
+    assert effective_observe_cap(no_deadline, at(2)) is None
+
+
+def test_alert_warns_explicitly_if_reads_remain_closed(tmp_path: Path):
+    from test_reconcile_multidb import PingDocker, _in_window, _v2_config
+
+    from contour.db import set_meta
+
+    cfg = _v2_config(tmp_path)
+    alerts: list[str] = []
+
+    def runner(database, *, cfg, conn, state, **kwargs):
+        # reads.open() failed after activation: the closed flag stayed behind.
+        run_id = state.start_run(database.name, "r1")
+        state.finish_run(run_id, "failed", "boom; also failed to reopen reads: x")
+        set_meta(conn, f"reads_closed:{database.name}:graph", "1")
+        return "failed"
+
+    result = reconcile(
+        cfg,
+        timer=False,
+        measure=False,
+        now=_in_window(),
+        paths=RuntimePaths(
+            db_path=str(tmp_path / "state.db"),
+            lock_path=str(tmp_path / "sync.lock"),
+        ),
+        lock_backend=MemoryBackend(),
+        docker=PingDocker(),
+        database="ubd",
+        database_runner=runner,
+        alert_send=lambda _cfg, msg: alerts.append(msg),
+    )
+    assert result == "failed"
+    joined = "\n".join(alerts)
+    assert "contour open --database ubd --force" in joined
+    assert cfg.databases["ubd"].services.graph_mcp in joined
+    assert "graph" in joined

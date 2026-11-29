@@ -57,6 +57,34 @@ def seconds_until_window_end(now: datetime, cfg: Config) -> float:
     return max(0.0, (end_dt - local).total_seconds())
 
 
+# A deadline that passed less than this long ago still counts as "this
+# morning, already passed"; further back, the next occurrence is meant (the
+# evening/night before the next morning's deadline).
+_OBSERVE_DEADLINE_PASSED_HOURS = 12.0
+
+
+def seconds_until_observe_deadline(now: datetime, cfg: Config) -> float | None:
+    """Seconds until ``schedule.observe_deadline`` (None when not configured).
+
+    Timezone-aware (``schedule.timezone``) and midnight-safe: at 23:30 with a
+    07:00 deadline the answer is the next morning (27000 s). ``0.0`` when the
+    deadline already passed this morning (07:05 → 0.0).
+    """
+    raw = getattr(cfg.schedule, "observe_deadline", None)
+    if not raw:
+        return None
+    tz = ZoneInfo(cfg.schedule.timezone)
+    local = now.replace(tzinfo=tz) if now.tzinfo is None else now.astimezone(tz)
+    deadline = _parse_hhmm(raw)
+    today = datetime.combine(local.date(), deadline, tzinfo=tz)
+    if local < today:
+        return (today - local).total_seconds()
+    passed = (local - today).total_seconds()
+    if passed < _OBSERVE_DEADLINE_PASSED_HOURS * 3600:
+        return 0.0
+    return ((today + timedelta(days=1)) - local).total_seconds()
+
+
 def remaining_write_seconds(
     *,
     now: datetime,

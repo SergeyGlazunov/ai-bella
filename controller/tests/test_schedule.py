@@ -54,3 +54,40 @@ def test_inside_window_with_deadline_ok(tmp_path: Path):
     assert (
         may_write(now=_now(2, 0), cfg=cfg, is_timer=False, measure=False) == "ok"
     )
+
+
+def test_seconds_until_observe_deadline_overnight(tmp_path: Path):
+    from contour.schedule import seconds_until_observe_deadline
+
+    cfg = _make_config(tmp_path, observe_deadline="07:00")
+    assert cfg.schedule.observe_deadline == "07:00"
+    assert seconds_until_observe_deadline(_now(1, 50), cfg) == 18600.0
+    assert seconds_until_observe_deadline(
+        datetime(2026, 9, 20, 23, 30, tzinfo=VLAD), cfg
+    ) == 27000.0
+    assert seconds_until_observe_deadline(_now(7, 5), cfg) == 0.0
+    assert seconds_until_observe_deadline(_now(12, 0), cfg) == 0.0
+
+
+def test_seconds_until_observe_deadline_converts_timezone(tmp_path: Path):
+    from datetime import timezone
+
+    from contour.schedule import seconds_until_observe_deadline
+
+    cfg = _make_config(tmp_path, observe_deadline="07:00")
+    # 15:50Z on the 19th is 01:50 in Vladivostok (UTC+10) on the 20th.
+    now = datetime(2026, 9, 19, 15, 50, tzinfo=timezone.utc)
+    assert seconds_until_observe_deadline(now, cfg) == 18600.0
+
+
+def test_observe_deadline_optional_and_validated(tmp_path: Path):
+    import pytest
+
+    from contour.schedule import seconds_until_observe_deadline
+
+    cfg_none = _make_config(tmp_path, observe_deadline=None)
+    assert cfg_none.schedule.observe_deadline is None
+    assert seconds_until_observe_deadline(_now(2, 0), cfg_none) is None
+    for bad in ("25:00", "7", "07:60", 420):
+        with pytest.raises(ValueError, match="observe_deadline"):
+            _make_config(tmp_path, observe_deadline=bad)

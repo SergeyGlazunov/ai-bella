@@ -139,7 +139,16 @@ class FakeDockerRunner:
                 ).fetchone()
                 self.job_id_at_start[cid] = None if row is None else str(row["container_id"])
             return subprocess.CompletedProcess(cmd, 0, stdout=cid, stderr="")
+        if cmd[:2] == ["docker", "stop"]:
+            if self.stop_fails:
+                raise subprocess.CalledProcessError(1, cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=cmd[-1], stderr="")
         if cmd[:2] == ["docker", "wait"]:
+            if self.conn is not None:
+                row = self.conn.execute(
+                    "SELECT status FROM jobs WHERE container_id = ?", (cmd[2],)
+                ).fetchone()
+                self.job_status_at_wait.append(None if row is None else str(row[0]))
             code = self.wait_codes[min(self._wait_i, len(self.wait_codes) - 1)]
             self._wait_i += 1
             return subprocess.CompletedProcess(
@@ -469,5 +478,83 @@ def test_log_directory_failure_preserves_successful_job(tmp_path: Path):
             "SELECT status, exit_code FROM jobs ORDER BY id DESC LIMIT 1"
         ).fetchone()
         assert row["status"] == "ok" and row["exit_code"] == 0
+    finally:
+        conn.close()
+
+
+def test_graph_job_marked_running_before_wait(tmp_path: Path):
+    cfg = _make_config(tmp_path)
+    conn, run_id = _init_run(tmp_path)
+    runner = FakeDockerRunner(wait_codes=[0], conn=conn)
+    try:
+        index_graph(cfg, conn, run_id, runner=runner)
+        assert runner.job_status_at_wait == ["running"]
+        row = conn.execute("SELECT status, started_at FROM jobs").fetchone()
+        assert row["status"] == "ok"
+        assert row["started_at"]
+    finally:
+        conn.close()
+
+
+def test_graph_full_timeout_stops_writer_saves_log_and_finalizes_job(tmp_path: Path):
+    from dataclasses import replace
+
+    from contour.index_graph import is_graph_full_needed
+    from contour.runtime_policy import WriterStillAlive
+
+    cfg = _make_config(tmp_path)
+    logs = tmp_path / "runs"
+    cfg = replace(cfg, runtime=replace(cfg.runtime, logs_path=str(logs)))
+    conn, run_id = _init_run(tmp_path)
+    runner = FakeDockerRunner(wait_codes=[3], conn=conn, log_text="partial full log")
+    original = runner.run
+    state = {"full_started": False}
+
+    def run(cmd, *, timeout=None):
+        # delta exits 3 normally; the FULL writer never finishes in budget.
+        if cmd[:2] == ["docker", "start"] and len(runner.job_status_at_wait) == 1:
+            state["full_started"] = True
+        if cmd[:2] == ["docker", "wait"] and state["full_started"]:
+            runner.calls.append(list(cmd))
+            raise subprocess.TimeoutExpired(cmd, timeout or 0)
+        return original(cmd, timeout=timeout)
+
+    runner.run = run  # type: ignore[method-assign]
+    try:
+        with pytest.raises(WriterStillAlive):
+            index_graph(cfg, conn, run_id, runner=runner, observe_cap=0.2)
+        jobs = conn.execute(
+            "SELECT stage, status, exit_code, finished_at, log_path, container_id "
+            "FROM jobs ORDER BY id"
+        ).fetchall()
+        assert [j["stage"] for j in jobs] == ["graph", "graph_full"]
+        full = jobs[1]
+        assert ["docker", "stop", "-t", "30", full["container_id"]] in runner.calls
+        assert full["status"] == "failed"
+        assert full["exit_code"] == -15
+        assert full["finished_at"]
+        assert full["log_path"]
+        log = Path(full["log_path"])
+        assert log.parent == logs
+        assert log.read_text(encoding="utf-8") == "partial full log"
+        assert is_graph_full_needed(conn, "ubd") is True
+    finally:
+        conn.close()
+
+
+def test_graph_timeout_with_failed_stop_records_null_exit_code(tmp_path: Path):
+    from contour.runtime_policy import WriterStillAlive
+
+    cfg = _make_config(tmp_path)
+    conn, run_id = _init_run(tmp_path)
+    runner = FakeDockerRunner(wait_codes=[0], conn=conn, stop_fails=True)
+    try:
+        with pytest.raises(WriterStillAlive):
+            # observe_cap=0 -> wait gives up before docker wait.
+            index_graph(cfg, conn, run_id, runner=runner, observe_cap=0.0)
+        job = conn.execute("SELECT status, exit_code, finished_at FROM jobs").fetchone()
+        assert job["status"] == "failed"
+        assert job["exit_code"] is None
+        assert job["finished_at"]
     finally:
         conn.close()

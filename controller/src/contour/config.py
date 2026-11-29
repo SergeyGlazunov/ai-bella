@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -98,6 +99,9 @@ class ScheduleConfig:
     timezone: str
     build_deadline_seconds: int | None
     duration_warn_seconds: int | None = None
+    # HH:MM local (schedule.timezone). Caps observation of an already running
+    # writer; window_end only gates *starting* work. Ignored by --force-window.
+    observe_deadline: str | None = None
 
 
 @dataclass(frozen=True)
@@ -264,13 +268,25 @@ def _parse_schedule(schedule_raw: dict[str, Any]) -> ScheduleConfig:
         raise ValueError("schedule.window_start/window_end must be HH:MM")
     if not timezone:
         raise ValueError("schedule.timezone is required")
+    observe_deadline = _parse_observe_deadline(schedule_raw.get("observe_deadline"))
     return ScheduleConfig(
         window_start=window_start,
         window_end=window_end,
         timezone=timezone,
         build_deadline_seconds=deadline,
         duration_warn_seconds=warn,
+        observe_deadline=observe_deadline,
     )
+
+
+def _parse_observe_deadline(value: Any) -> str | None:
+    if value is None or value == "":
+        return None
+    text = str(value).strip()
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if match is None or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+        raise ValueError("schedule.observe_deadline must be HH:MM or null")
+    return f"{int(match.group(1)):02d}:{match.group(2)}"
 
 
 def _parse_alert(alert_raw: dict[str, Any]) -> AlertConfig:

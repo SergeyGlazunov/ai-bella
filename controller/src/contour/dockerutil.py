@@ -257,6 +257,21 @@ def start(container_id: str, *, runner: DockerRunner | None = None) -> None:
     docker_runner.run(["docker", "start", container_id])
 
 
+def stop(
+    container_id: str,
+    *,
+    timeout: int = 30,
+    runner: DockerRunner | None = None,
+) -> None:
+    """``docker stop -t <timeout> <container>`` with a bounded subprocess budget."""
+    docker_runner = runner if runner is not None else _get_default_runner()
+    grace = max(0, int(timeout))
+    docker_runner.run(
+        ["docker", "stop", "-t", str(grace), container_id],
+        timeout=float(grace) + 30.0,
+    )
+
+
 def _run_observe_callback(on_observe) -> None:
     """Run the observation callback; a warn path must never break the wait."""
     if on_observe is None:
@@ -281,8 +296,9 @@ def wait(
     preserving legacy small-budget callers. Otherwise the total comes from
     ``observe_cap`` or ``RuntimePolicy.writer_max_observe_seconds`` so a real
     nightly stage (graph FULL ≈ hours) is observed to completion in the same
-    night instead of deferring after the first 300 s chunk. The container is
-    never killed; total-cap exhaustion raises ``WriterStillAlive``.
+    night instead of deferring after the first 300 s chunk. ``wait`` itself
+    never kills the container; total-cap exhaustion raises ``WriterStillAlive``
+    and the caller (e.g. ``index_graph``) decides whether to ``stop`` it.
     ``on_observe`` runs on every chunk expiry (≈ every 300 s) so duration
     warnings fire while the writer still runs.
     """

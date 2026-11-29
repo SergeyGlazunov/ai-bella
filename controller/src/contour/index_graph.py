@@ -13,8 +13,10 @@ from contour.dockerutil import (
     SubprocessRunner,
     compose_create,
     start,
+    stop,
     wait,
 )
+from contour.runtime_policy import WriterStillAlive
 
 
 def graph_full_needed_key(database: str) -> str:
@@ -113,10 +115,25 @@ def _insert_job(
     return int(cur.lastrowid)
 
 
+def _mark_job_running(conn: sqlite3.Connection, job_id: int) -> None:
+    """created -> running right after ``docker start`` (before ``wait``)."""
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE jobs SET status = 'running', started_at = ? WHERE id = ?",
+        (now, job_id),
+    )
+    conn.commit()
+
+
+# Synthetic Contour marker: writer stopped by the orchestrator at the observe
+# deadline / observation cap. Not a real Docker code (143/137 are SIGTERM/KILL).
+EXIT_STOPPED_BY_CONTOUR = -15
+
+
 def _finish_job(
     conn: sqlite3.Connection,
     job_id: int,
-    exit_code: int,
+    exit_code: int | None,
     log_path: str | None,
 ) -> None:
     now = datetime.now(timezone.utc).isoformat()
@@ -325,12 +342,37 @@ def _run_graph_job(
     database = _database_for_run(cfg, conn, run_id)
     job_id = _insert_job(conn, run_id, stage, container_id, database=database)
     start(container_id, runner=docker)
-    exit_code = wait(
-        container_id,
-        runner=docker,
-        observe_cap=observe_cap,
-        on_observe=on_observe,
-    )
+    _mark_job_running(conn, job_id)
+    try:
+        exit_code = wait(
+            container_id,
+            runner=docker,
+            observe_cap=observe_cap,
+            on_observe=on_observe,
+        )
+    except WriterStillAlive:
+        # Observation budget / observe deadline: do not leave a writer running
+        # into the working day. Stop it, keep its log, record the job, and let
+        # the caller defer. graph_full_needed stays set for graph_full.
+        stopped = True
+        try:
+            stop(container_id, timeout=30, runner=docker)
+        except Exception:
+            stopped = False
+        log_path = None
+        try:
+            log_path = _copy_logs(
+                docker, container_id, cfg=cfg, logs_dir=logs_path
+            )
+        except Exception:
+            log_path = None
+        _finish_job(
+            conn,
+            job_id,
+            EXIT_STOPPED_BY_CONTOUR if stopped else None,
+            log_path,
+        )
+        raise
     # Logging must never block recording the real indexer exit code.
     log_path = None
     try:
