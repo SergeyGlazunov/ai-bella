@@ -1,8 +1,16 @@
 ﻿# STATUS
 
-**Updated:** 2026-11-29  
+**Updated:** 2026-12-01  
 **Repo:** https://github.com/SergeyGlazunov/ai-bella  
 **Stand:** ADM-SAPHX-TECH — contour owns index/publish (`ai-contour.timer` enabled)
+
+## Chat model cutover (token / reasoning analysis)
+
+| When (Asia/Vladivostok) | Change | Scope | Baseline for analysis |
+|-------------------------|--------|-------|------------------------|
+| **2026-12-01** (applied ~midday local; WebUI restarted after DB update) | `reasoning_effort`: **medium → high** | Workspace models: `glm-SA (UBD)`, `glm-SA (KB)`, `glm-BA (UBD)`, `glm-BA (KB)` (base `for_bella` → glm-5.3 / flash / 5.4). Not changed: raw `qwen-dns/glm-5.3*`, `Qwen-SA (UBD)`, `glm 5.4 (Тестирование)`. | OmniRoute call_logs and token usage **before** this date = medium; **on/after** this date for those four models = high. Compare `reasoning_effort` in request bodies and reasoning-token counters. |
+
+Detail: [docs/incidents/2026-12-01-glm-reasoning-effort-high.md](docs/incidents/2026-12-01-glm-reasoning-effort-high.md).
 
 ## Active runtime
 
