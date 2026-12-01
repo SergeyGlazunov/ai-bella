@@ -30,6 +30,11 @@ from contour.schedule import (
     seconds_until_observe_deadline,
 )
 from contour.runtime_policy import DEFAULT_RUNTIME_POLICY, WriterStillAlive
+from contour.scheduler import (
+    aggregate_database_results,
+    order_databases_for_night,
+    select_databases,
+)
 from contour.state import StateStore, _utc_now
 from contour.verify import SubprocessGitDiffRunner
 
@@ -37,6 +42,13 @@ DEFAULT_DB = "/srv/ai-contour/state/state.db"
 DEFAULT_LOCK = "/srv/ai-contour/locks/sync.lock"
 
 DatabaseRunner = Callable[..., str]
+
+# Re-export scheduler helpers for existing importers.
+__all__ = (
+    "aggregate_database_results",
+    "order_databases_for_night",
+    "select_databases",
+)
 
 
 @dataclass(frozen=True)
@@ -67,16 +79,6 @@ def resolve_runtime_paths(
     if resolved_lock is None:
         resolved_lock = runtime.lock_path if runtime is not None else DEFAULT_LOCK
     return RuntimePaths(db_path=resolved_db, lock_path=resolved_lock)
-
-
-def aggregate_database_results(results: Sequence[tuple[str, str]]) -> str:
-    """Combine per-database outcomes: any failed → failed; else deferred; else success."""
-    statuses = [status for _name, status in results]
-    if any(status == "failed" for status in statuses):
-        return "failed"
-    if any(status == "deferred" for status in statuses):
-        return "deferred"
-    return "success"
 
 
 def _reads_still_closed_lines(
@@ -207,21 +209,6 @@ def _safe_send(send, cfg, message: str) -> None:
         send(cfg, message)
     except Exception as exc:
         print(f"[contour] alert send failed: {exc}", file=sys.stderr)
-
-
-def select_databases(
-    cfg, database: str | None = None
-) -> list[DatabaseConfig]:
-    """Enabled databases in YAML order, optionally filtered to one name."""
-    databases = cfg.databases or {}
-    if database is not None:
-        selected = databases.get(database)
-        if selected is None:
-            raise ValueError(f"unknown database: {database}")
-        if not selected.enabled:
-            raise ValueError(f"database disabled: {database}")
-        return [selected]
-    return list(enabled_databases(cfg).values())
 
 
 def _normalize_db_result(status: str) -> str:
@@ -442,7 +429,7 @@ def _watch_reload_for_database(database: DatabaseConfig, fallback=None):
     del fallback
 
     def _reload() -> None:
-        from contour.watch_bsl import reload_bsl_daemon
+        from contour.bsl_ctl import reload_bsl_daemon
 
         reload_bsl_daemon(database)
 
@@ -1463,13 +1450,6 @@ def _reopen_reads_v2_database(
                         send, cfg, f"reopen refused: {db.name} writer state unknown"
                     )
                     return "failed"
-                if is_graph_full_needed(conn, db.name):
-                    _safe_send(
-                        send,
-                        cfg,
-                        f"reopen refused: {db.name} graph FULL still needed",
-                    )
-                    return "failed"
                 all_profiles = list((cfg.databases or {}).values())
                 block = writer_blocks_database(
                     conn, db, all_profiles, docker, cfg=cfg
@@ -1477,7 +1457,26 @@ def _reopen_reads_v2_database(
                 if block is not None:
                     _safe_send(send, cfg, f"reopen refused: {block}")
                     return "failed"
-                for layer in db.required_layers:
+            ctrl = DatabaseReadController(
+                db, conn, docker, watch_reload=watch_reload
+            )
+            published = ""
+            try:
+                published = str(
+                    StateStore(conn).get_database(db.name)["published_revision"] or ""
+                )
+            except Exception:
+                published = ""
+            opened = 0
+            for layer in db.required_layers:
+                if not force:
+                    if layer == "graph" and is_graph_full_needed(conn, db.name):
+                        _safe_send(
+                            send,
+                            cfg,
+                            f"reopen skip: {db.name} graph FULL still needed",
+                        )
+                        continue
                     row = conn.execute(
                         """
                         SELECT status, applied_revision FROM layer_state
@@ -1489,16 +1488,28 @@ def _reopen_reads_v2_database(
                         _safe_send(
                             send,
                             cfg,
-                            f"reopen refused: {db.name} layer {layer} not ready",
+                            f"reopen skip: {db.name} layer {layer} not ready",
                         )
-                        return "failed"
-            ctrl = DatabaseReadController(
-                db, conn, docker, watch_reload=watch_reload
-            )
-            try:
-                ctrl.open()
-            except Exception as exc:
-                _safe_send(send, cfg, f"reopen failed for {db.name}: {exc}")
+                        continue
+                    applied = str(row["applied_revision"] or "")
+                    if published and applied and applied != published:
+                        _safe_send(
+                            send,
+                            cfg,
+                            f"reopen skip: {db.name} layer {layer} "
+                            f"applied {applied[:12]} != published {published[:12]}",
+                        )
+                        continue
+                try:
+                    ctrl.open_layer(layer)
+                    opened += 1
+                except Exception as exc:
+                    _safe_send(
+                        send, cfg, f"reopen failed for {db.name}/{layer}: {exc}"
+                    )
+                    return "failed"
+            if opened == 0:
+                _safe_send(send, cfg, f"reopen refused: {db.name} no layer opened")
                 return "failed"
             return "success"
     finally:

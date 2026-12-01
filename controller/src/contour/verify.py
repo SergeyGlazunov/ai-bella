@@ -363,7 +363,7 @@ def graph_ownership_counts(
     docker = runner if runner is not None else SubprocessRunner()
     user = str(neo4j_user or "neo4j").replace("'", "")
     script = "\\n".join(GRAPH_OWNERSHIP_CYPHER)
-    # Password stays in container env (same contract as probe_graph.sh).
+    # Password stays in container env (same contract as Neo4j auth in compose).
     inner = (
         'PASS="${HC_NEO4J_PASSWORD:-${NEO4J_PASSWORD:-}}"; '
         'if [ -z "$PASS" ]; then echo "graph health: no password" >&2; exit 2; fi; '

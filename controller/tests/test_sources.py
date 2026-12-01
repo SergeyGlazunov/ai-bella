@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -427,6 +428,28 @@ def test_rollback_restores_previous(tmp_path: Path):
     assert (published / "old.txt").read_text(encoding="utf-8") == "old"
     assert not (published / "new.txt").exists()
     assert not previous.exists()
+
+
+def test_mirror_replaces_same_size_same_mtime_when_bytes_differ(tmp_path: Path):
+    """Same-second same-length edits must not leave published stale."""
+    from contour.sources import _mirror_tree_into
+
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "flag.xml").write_text("<a>0</a>", encoding="utf-8")
+    (dst / "flag.xml").write_text("<a>1</a>", encoding="utf-8")
+    # Force identical size + mtime_ns so the old second-precision skip would fire.
+    src_file = src / "flag.xml"
+    dst_file = dst / "flag.xml"
+    st = src_file.stat()
+    os.utime(dst_file, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert src_file.stat().st_size == dst_file.stat().st_size
+    assert src_file.stat().st_mtime_ns == dst_file.stat().st_mtime_ns
+    assert src_file.read_text(encoding="utf-8") != dst_file.read_text(encoding="utf-8")
+    _mirror_tree_into(src, dst)
+    assert dst_file.read_text(encoding="utf-8") == "<a>0</a>"
 
 
 def test_git_prepare_returns_published_without_staging(tmp_path: Path):

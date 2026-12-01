@@ -43,13 +43,6 @@ storage:
   code_index_volume: bsl-indexer_bsl-indexer-home
 adapters:
   idle_probe: [contour.idle_bsl]
-  code_index:
-    check_bsl: [/opt/ai-contour/integrations/probe_code_index.sh, present, "{path}"]
-    check_deletion: [/opt/ai-contour/integrations/probe_code_index.sh, absent, "{path}"]
-  graph:
-    check_bsl: [/opt/ai-contour/integrations/probe_graph.sh, present, "{path}"]
-    check_xml: [/opt/ai-contour/integrations/probe_graph.sh, present, "{path}"]
-    check_deletion: [/opt/ai-contour/integrations/probe_graph.sh, absent, "{path}"]
 """
 
 

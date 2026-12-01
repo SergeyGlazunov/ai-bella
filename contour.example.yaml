@@ -1,6 +1,6 @@
 schema_version: 2
 
-# Shared runtime for the Linux contour stand. Paths are kit placeholders —
+# Shared runtime for the Linux contour stand. Paths are kit placeholders вЂ”
 # no live hostnames, credentials, or private URLs.
 runtime:
   root: /srv/ai-contour
@@ -77,29 +77,6 @@ databases:
     adapters:
       idle_probe:
         - contour.idle_bsl
-      code_index:
-        check_bsl:
-          - /opt/ai-contour/integrations/probe_code_index.sh
-          - present
-          - "{path}"
-        check_deletion:
-          - /opt/ai-contour/integrations/probe_code_index.sh
-          - absent
-          - "{path}"
-      graph:
-        check_bsl:
-          - /opt/ai-contour/integrations/probe_graph.sh
-          - present
-          - "{path}"
-        check_xml:
-          - /opt/ai-contour/integrations/probe_graph.sh
-          - present
-          - "{path}"
-        check_deletion:
-          - /opt/ai-contour/integrations/probe_graph.sh
-          - absent
-          - "{path}"
-
   klon_opl:
     enabled: true
     required_layers: [code_index]
@@ -126,20 +103,6 @@ databases:
     adapters:
       idle_probe:
         - contour.idle_bsl
-      code_index:
-        check_bsl:
-          - /opt/ai-contour/integrations/probe_code_index.sh
-          - present
-          - "{path}"
-        check_deletion:
-          - /opt/ai-contour/integrations/probe_code_index.sh
-          - absent
-          - "{path}"
-      graph:
-        check_bsl:
-          - /opt/ai-contour/integrations/probe_graph.sh
-          - present
-          - "{path}"
   ubd:
     enabled: true
     required_layers: [graph, code_index]
@@ -154,8 +117,8 @@ databases:
       graph_project: ai2-mcp-ubd
       graph_service: metadata-indexer
       graph_mcp: mcp-metadata-graph
-      # Neo4j container for probe_graph.sh (NEO4J_CONTAINER). Required per DB when
-      # graph probes run; not derived from storage.graph_volume. Set the real
+      # Neo4j container for graph health (NEO4J_CONTAINER). Required per DB when
+      # graph verify runs; not derived from storage.graph_volume. Set the real
       # compose service/container name on the stand (do not guess from the volume).
       neo4j_container: ""
       bsl_compose_dir: /srv/ai-contour/compose/bsl-ubd
@@ -170,26 +133,3 @@ databases:
     adapters:
       idle_probe:
         - contour.idle_bsl
-      code_index:
-        check_bsl:
-          - /opt/ai-contour/integrations/probe_code_index.sh
-          - present
-          - "{path}"
-        check_deletion:
-          - /opt/ai-contour/integrations/probe_code_index.sh
-          - absent
-          - "{path}"
-      graph:
-        check_bsl:
-          - /opt/ai-contour/integrations/probe_graph.sh
-          - present
-          - "{path}"
-        check_xml:
-          - /opt/ai-contour/integrations/probe_graph.sh
-          - present
-          - "{path}"
-        check_deletion:
-          - /opt/ai-contour/integrations/probe_graph.sh
-          - absent
-          - "{path}"
-

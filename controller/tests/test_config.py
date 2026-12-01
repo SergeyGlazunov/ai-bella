@@ -44,9 +44,10 @@ def test_example_yaml_loads_adapters():
     assert cfg.schema_version == 2
     assert set(cfg.databases) == {"ubd", "kb", "klon_opl"}
     ubd = cfg.databases["ubd"]
-    assert ubd.adapters.idle_probe
-    assert ubd.adapters.code_index.check_bsl
-    assert ubd.adapters.graph.check_xml
+    assert ubd.adapters.idle_probe == ["contour.idle_bsl"]
+    # Content probes optional; nightly uses verify_index_health.
+    assert ubd.adapters.code_index.check_bsl is None
+    assert ubd.adapters.graph.check_xml is None
     assert cfg.adapters is not None
     assert cfg.adapters.idle_probe
     assert cfg.schedule.duration_warn_seconds is None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import filecmp
 import hashlib
 import os
 import re
@@ -362,9 +363,10 @@ def _mirror_tree_into(
             elif target.exists() and target.is_file():
                 src_st = entry.stat()
                 dst_st = target.stat()
-                if (
-                    src_st.st_size == dst_st.st_size
-                    and int(src_st.st_mtime) == int(dst_st.st_mtime)
+                # Equal size alone is not enough: same-second edits can keep
+                # length and even mtime_ns. Skip only when bytes match.
+                if src_st.st_size == dst_st.st_size and filecmp.cmp(
+                    entry, target, shallow=False
                 ):
                     continue
                 _force_writable(target)

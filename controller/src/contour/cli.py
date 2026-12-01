@@ -31,7 +31,7 @@ from contour.reconcile import (
     resolve_runtime_paths,
     select_databases,
 )
-from contour.watch_bsl import reload_bsl_daemon
+from contour.bsl_ctl import reload_bsl_daemon
 
 DEFAULT_CONFIG = "/etc/ai-contour/contour.yaml"
 STATE_BACKUP_RETAIN_DAYS = 14

@@ -300,7 +300,7 @@ def production_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "contour.reconcile._docker_for_database",
         lambda _db, base: base,
     )
-    monkeypatch.setattr("contour.watch_bsl.reload_bsl_daemon", lambda _cfg: None)
+    monkeypatch.setattr("contour.bsl_ctl.reload_bsl_daemon", lambda _cfg: None)
     # watcher heal/reload would hit real docker if wired; keep stub
     # via _watch_reload_for_database → reload_bsl_daemon (already stubbed).
 

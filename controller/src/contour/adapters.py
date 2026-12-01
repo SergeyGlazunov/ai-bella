@@ -204,15 +204,13 @@ def build_probes(
     engine_env = getattr(docker, "_env", None)
     if isinstance(engine_env, dict) and engine_env:
         env = {**env, **engine_env}
+    # Content probes (bash check_bsl/…) are optional. Nightly verify uses
+    # verify_index_health; set CONTOUR_CONTENT_PROBES=1 plus commands to opt in.
     code_raw = getattr(adapters, "code_index", None)
-    if "code_index" in layers and code_raw is None:
-        raise MissingAdapters("adapters.code_index is required")
     code_index = CommandProbe(
-        check_bsl_cmd=_require_cmd(
-            "code_index", "check_bsl", getattr(code_raw, "check_bsl", None)
-        ),
-        check_deletion_cmd=_require_cmd(
-            "code_index", "check_deletion", getattr(code_raw, "check_deletion", None)
+        check_bsl_cmd=getattr(code_raw, "check_bsl", None) if code_raw else None,
+        check_deletion_cmd=(
+            getattr(code_raw, "check_deletion", None) if code_raw else None
         ),
         runner=docker,
         env=env,
@@ -220,15 +218,11 @@ def build_probes(
     graph = None
     if "graph" in layers:
         graph_raw = getattr(adapters, "graph", None)
-        if graph_raw is None:
-            raise MissingAdapters("adapters.graph is required")
         graph = CommandProbe(
-            check_bsl_cmd=getattr(graph_raw, "check_bsl", None),
-            check_xml_cmd=_require_cmd(
-                "graph", "check_xml", getattr(graph_raw, "check_xml", None)
-            ),
-            check_deletion_cmd=_require_cmd(
-                "graph", "check_deletion", getattr(graph_raw, "check_deletion", None)
+            check_bsl_cmd=getattr(graph_raw, "check_bsl", None) if graph_raw else None,
+            check_xml_cmd=getattr(graph_raw, "check_xml", None) if graph_raw else None,
+            check_deletion_cmd=(
+                getattr(graph_raw, "check_deletion", None) if graph_raw else None
             ),
             runner=docker,
             env=env,

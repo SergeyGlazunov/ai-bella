@@ -121,7 +121,7 @@ class ServicesConfig:
     bsl_publish_port: int
     bsl_daemon_toml: str
     webui_network: str
-    # Explicit Neo4j container for probe_graph.sh — not derived from graph_volume.
+    # Explicit Neo4j container for graph health checks — not derived from graph_volume.
     neo4j_container: str = ""
 
 
@@ -350,9 +350,19 @@ def _parse_adapter_commands(raw: Any, section: str) -> AdapterCommands:
 
 def _parse_adapters(adapters_raw: dict[str, Any], label: str = "adapters") -> AdaptersConfig:
     idle = _parse_command_list(adapters_raw.get("idle_probe"), f"{label}.idle_probe")
+    code_raw = adapters_raw.get("code_index")
+    graph_raw = adapters_raw.get("graph")
     return AdaptersConfig(
-        code_index=_parse_adapter_commands(adapters_raw.get("code_index"), "code_index"),
-        graph=_parse_adapter_commands(adapters_raw.get("graph"), "graph"),
+        code_index=(
+            _parse_adapter_commands(code_raw, "code_index")
+            if isinstance(code_raw, dict)
+            else AdapterCommands()
+        ),
+        graph=(
+            _parse_adapter_commands(graph_raw, "graph")
+            if isinstance(graph_raw, dict)
+            else AdapterCommands()
+        ),
         idle_probe=idle,
     )
 

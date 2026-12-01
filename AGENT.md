@@ -134,7 +134,8 @@ Skills/Tools в комплекте — markdown в `integrations/skills/` и к�
 См. [contour.example.yaml](contour.example.yaml). Ключевое:
 
 - окно старта `01:30–06:00` `Asia/Vladivostok`; вне окна — `deferred`; `schedule.observe_deadline: "07:00"` — предел наблюдения за писателем (см. §6.7);
-- IdleProbe: `contour.idle_bsl` (in-process);
+- IdleProbe: `contour.idle_bsl` (in-process); content probes bash не нужны — `verify_index_health`;
+- порядок ночи: package (без graph → с graph) → git; не полагаться на порядок ключей YAML;
 - `METADATA_MAX_ITERATIONS=1` (оверлей УБД) — trade-off стабильности ночи;
 - `duration_warn_seconds: null` не hard-stop;
 - `alert.command` — один канал, текст на stdin;
