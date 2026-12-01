@@ -13,13 +13,19 @@ MCP ходит в Confluence Data Center по REST. Запись выключе�
 
 Обычный путь:
 
-1. `confluence_search` — простой текст или CQL, `limit` 5–10, не 50.
+1. `confluence_search` — простой текст или CQL, **`limit` ≤ 10** (один поиск). Tool hard-cap **20**.
 2. Из выдачи возьми id/title/url. Несколько страниц — покажи список, не выбирай молча, если вопрос неоднозначный.
-3. Нужен текст — `confluence_get_page` по id одной–двух страниц. Не выкачивай дерево целиком.
+3. Нужен текст — `confluence_get_page` по id **одной–двух** страниц. Не выкачивай дерево целиком.
 
 По необходимости: `confluence_get_page_children`, `confluence_get_space_page_tree` (узко, не весь сайт), `confluence_get_labels`.
 
 Не вызывать без прямой просьбы: вложения и картинки (`confluence_download_*`, `confluence_get_page_images`), история и diff, комментарии, restrictions.
+
+## Лимиты поиска (не класть Confluence)
+
+- Расплывчатый запрос — **уточни** или сузь CQL; не запускай серию широких `confluence_search`.
+- Не делай второй/третий search «на всякий случай», пока пользователь не попросил или первая выдача пуста.
+- Не обходи сайт через `get_space_page_tree` / children без узкого space/parent.
 
 ## Правила
 

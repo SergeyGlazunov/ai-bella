@@ -11,13 +11,15 @@ Namespace: `user-confluence`. REST в Confluence Data Center. Запись вы�
 
 ## Какие tools звать
 
-1. `confluence_search` — текст или CQL, `limit` 5–10, не 50.
+1. `confluence_search` — текст или CQL, **`limit` ≤ 10** (hard-cap tool 20). Один поиск.
 2. Из выдачи возьми id/title/url. Несколько страниц — список, не выбирай молча, если вопрос неоднозначный.
 3. Нужен текст — `confluence_get_page` по id одной–двух страниц. Не выкачивай дерево целиком.
 
 По необходимости: `confluence_get_page_children`, `confluence_get_space_page_tree` (узко), `confluence_get_labels`.
 
 Не вызывать без прямой просьбы: `confluence_download_*`, `confluence_get_page_images`, история, diff, комментарии, restrictions.
+
+Расплывчатый запрос — уточни; не серия широких search и не обход всего space tree.
 
 ## Правила
 

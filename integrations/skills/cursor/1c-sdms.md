@@ -35,6 +35,13 @@ Namespace: `user-sdms` / Open WebUI `sdms_read`. Live API SDMS. Запись о�
 
 Спринты — `sdms_branch_sprints`, состав — `sdms_sprint_objects`. ЗР — `sdms_get_devrequest` / `sdms_get_devrequest_tasks`. Канбан — `sdms_kanban_lists` / `sdms_kanban_data`. Проверка связи — `sdms_version`.
 
+### Лимиты (не класть SDMS)
+
+- ≤ 8 вызовов SDMS на ответ; номер известен → get, не перебор.
+- Children ВЗ: таблица; get ≤ 5 карточек (tool children ≤ 50).
+- Comments: только `page=1` (tool rejects `page > 5`).
+- Каскад номеров из текста — только по просьбе / один критичный номер.
+
 Не вызывать без нужды длинный канбан целиком. После 6–8 вызовов — ответ.
 
 ## Ответ
