@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from contour.bsl_ctl import _parse_reload_json, reload_bsl
-from contour.watch_bsl import reload_bsl_daemon
+from contour.bsl_ctl import reload_bsl_daemon
 
 
 def test_parse_reload_json_prefers_reloaded_object():

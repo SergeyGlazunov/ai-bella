@@ -389,8 +389,8 @@ def validate_package(
     if not config_xml.is_file() or _is_reparse_point(config_xml):
         raise PackageError("missing src/Configuration.xml")
 
-    if verify_checksum:
-        _reject_unsafe_paths(root)
+    # Structure/safety always — never gated on checksum (identity hash ≠ tree walk).
+    _reject_unsafe_paths(root)
 
     try:
         raw = json.loads(manifest_path.read_text(encoding="utf-8"))

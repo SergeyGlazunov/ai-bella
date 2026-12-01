@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 import sqlite3
 import subprocess
 import time
@@ -163,13 +162,8 @@ class DatabaseReadController:
             layer for layer in _LAYER_ORDER if layer in database.required_layers
         )
         self.close_attempted = False
-        self._watch_backup: str | None = None
-        # Migrate legacy flags before snapshotting entry state so a prior
-        # global reads_closed=1 is not mistaken for "was open".
+        # Migrate legacy UBD global flag into per-layer keys once.
         self._migrate_legacy_ubd_flags()
-        self._closed_on_entry = {
-            layer: self._layer_flag_closed(layer) for layer in self.required_layers
-        }
 
     def _code_open_src(self) -> Path:
         if self.open_gate_src is not None:
@@ -255,19 +249,14 @@ class DatabaseReadController:
             # reported as degraded by the MCP ownership check.
             pass
         elif layer == "code_index":
-            # Product contract: a failed/nightly DB must not kill chat MCP.
-            # BSL code-index is SQLite WAL — readers stay on webui_network while
-            # the indexer writes. Isolation is the SQLite flag + idle probe, not
-            # docker network amputation.
+            # BSL is SQLite WAL — readers stay on webui_network. Isolation is the
+            # write-window meta flag + idle probe, not network/toml surgery.
             if not bool(self.docker.idle_probe()):
                 raise RuntimeError(
                     f"bsl idle probe busy for {name}; refusing close/write"
                 )
-            self._pause_watcher()
         else:
             raise ValueError(f"unknown layer: {layer}")
-        if not self._layer_verify_closed(layer):
-            raise RuntimeError(f"verify closed failed for {name}/{layer}")
         set_meta(self.conn, scoped_read_key("reads_closed", name, layer), "1")
 
     def open_layer(self, layer: str) -> None:
@@ -283,10 +272,10 @@ class DatabaseReadController:
         elif layer == "code_index":
             if self.active_writer:
                 raise RuntimeError(
-                    f"refusing to restore watcher for {name}: active writer"
+                    f"refusing to open code_index for {name}: active writer"
                 )
             self._assert_code_open_gates()
-            # Heal accidental disconnects; close no longer removes the network.
+            # Heal accidental disconnects; close never removes the network.
             if services.webui_network not in self._network_names():
                 self.docker.run(
                     [
@@ -297,7 +286,6 @@ class DatabaseReadController:
                         services.bsl_container,
                     ]
                 )
-            self._restore_watcher()
         else:
             raise ValueError(f"unknown layer: {layer}")
         set_meta(self.conn, scoped_read_key("reads_closed", name, layer), "")
@@ -305,24 +293,18 @@ class DatabaseReadController:
         self._clear_legacy_ubd_if_open()
 
     def reopen_if_safe_after_pre_activation_failure(self) -> None:
-        """Restore reads this attempt may have partially closed (pre-activation)."""
+        """Clear write-window flags this attempt set (pre-activation failure).
+
+        Always reopen layers after a close attempt on this controller — do not
+        preserve a prior night's stuck ``reads_closed`` when this run also closed.
+        If ``close_attempted`` is false (failure before close), leave flags alone.
+        """
         if self.index_mutated:
             return
         if not self.close_attempted:
             return
         for layer in self.required_layers:
-            if self._closed_on_entry.get(layer):
-                continue
             self.open_layer(layer)
-
-    def _layer_verify_closed(self, layer: str) -> bool:
-        if layer == "graph":
-            # Meta-only close; the MCP container is intentionally left running.
-            return True
-        if layer == "code_index":
-            # Network stays up; "closed" is the SQLite write-window flag only.
-            return True
-        return False
 
     def _graph_status(self) -> str:
         result = self.docker.run(
@@ -347,49 +329,3 @@ class DatabaseReadController:
             ]
         )
         return result.stdout or ""
-
-    def _pause_watcher(self) -> None:
-        """Do not strip [[paths]] from daemon.toml; isolate via webui_network only.
-
-        If the working file already lost [[paths]] but a non-empty .bak still has
-        them, restore from .bak so close does not leave a permanently broken toml.
-        """
-        toml_path = self.database.services.bsl_daemon_toml
-        path = Path(toml_path)
-        if not path.is_file():
-            raise RuntimeError(
-                f"daemon.toml missing for {self.database.name}: {toml_path}"
-            )
-        backup = Path(toml_path + ".bak")
-        self._watch_backup = str(backup)
-        text = path.read_text(encoding="utf-8")
-        if "[[paths]]" in text:
-            return
-        if (
-            backup.is_file()
-            and backup.stat().st_size > 0
-            and "[[paths]]" in backup.read_text(encoding="utf-8")
-        ):
-            shutil.copy2(backup, path)
-            self.watch_reload()
-
-    def _restore_watcher(self) -> None:
-        """Heal a damaged daemon.toml from .bak; never rewrite a healthy file."""
-        if self.active_writer:
-            raise RuntimeError(
-                f"refusing watcher restore for {self.database.name}: active writer"
-            )
-        toml_path = self.database.services.bsl_daemon_toml
-        backup = Path(self._watch_backup or (toml_path + ".bak"))
-        path = Path(toml_path)
-        text = path.read_text(encoding="utf-8") if path.is_file() else ""
-        damaged = "[[paths]]" not in text
-        if not damaged:
-            return
-        if (
-            backup.is_file()
-            and backup.stat().st_size > 0
-            and "[[paths]]" in backup.read_text(encoding="utf-8")
-        ):
-            shutil.copy2(backup, path)
-            self.watch_reload()

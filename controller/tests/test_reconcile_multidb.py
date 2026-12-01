@@ -22,8 +22,10 @@ VLAD = ZoneInfo("Asia/Vladivostok")
 
 
 def _enabled_order(cfg) -> list[str]:
-    """YAML key order of enabled databases — not a hard-coded ubd-first list."""
-    return list(enabled_databases(cfg).keys())
+    """Night schedule order: package (light→heavy) before git/graph."""
+    from contour.scheduler import select_databases
+
+    return [db.name for db in select_databases(cfg)]
 
 
 def _in_window() -> datetime:
@@ -73,7 +75,7 @@ class RecordingRunner:
         return self.outcomes.get(database.name, self.default)
 
 
-def test_v2_preserves_config_order(tmp_path: Path):
+def test_v2_schedules_packages_before_git(tmp_path: Path):
     cfg = _v2_config(tmp_path)
     runner = RecordingRunner()
     paths = RuntimePaths(

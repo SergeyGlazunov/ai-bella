@@ -213,3 +213,8 @@ def reload_bsl(
     data = _parse_reload_json(text)
     if data.get("reloaded") is not True:
         raise RuntimeError(f"daemon reload reloaded!=true: {data.get('error')!r}")
+
+
+def reload_bsl_daemon(cfg) -> None:
+    """Reload bsl-indexer for ``cfg.services.bsl_container`` via docker exec."""
+    reload_bsl(cfg.services.bsl_container)

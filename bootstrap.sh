@@ -167,11 +167,7 @@ if [ -f "$ROOT/integrations/alert.sh.example" ] && [ ! -f "$DEST/alert.sh" ]; th
 fi
 ensure_alert_permissions
 
-for probe in probe_code_index.sh probe_graph.sh; do
-  if [ -f "$DEST/integrations/$probe" ]; then
-    chmod 755 "$DEST/integrations/$probe"
-  fi
-done
+# Content probes are Python verify_index_health; no bash probe_*.sh in kit.
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "python3 not found; install Python 3.11+ in WSL Ubuntu." >&2
