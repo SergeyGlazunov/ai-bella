@@ -4,7 +4,7 @@
 
 Ночной прогон стенда ADM-SAPHX-TECH — `ai-contour.timer` и команды из [NIGHTLY.md](NIGHTLY.md). Задачи Windows `UBD Config Sync` и `UBD Config Git Sync` остаются выключенными.
 
-Контракт продукта: [docs/superpowers/specs/2026-10-18-installable-contour-design.md](docs/superpowers/specs/2026-10-18-installable-contour-design.md). Для агента разработки: [AGENT.md](AGENT.md). Факты стенда: [STATUS.md](STATUS.md). Манифест состава: [release-manifest.json](release-manifest.json).
+Контракт продукта и правила для агента: [AGENT.md](AGENT.md). Факты стенда: [STATUS.md](STATUS.md). Манифест состава: [release-manifest.json](release-manifest.json).
 
 Не копировать leftover с `C:\MCP`, `C:\ai-stack`, `C:\instructions-main-system_analytics`.
 

@@ -1,27 +1,107 @@
 # AI-Contour — для агента
 
-Контракт продукта, вектор и алгоритм правки — **[docs/superpowers/specs/2026-10-18-installable-contour-design.md](docs/superpowers/specs/2026-10-18-installable-contour-design.md)**. Его читают до кода; для новой работы он выше этого файла.
+Этот файл — **контракт продукта** и операционные инварианты. Его читают до кода. При расхождении с другими документами для новой работы верен он.
 
-Этот файл — операционные инварианты агента и запреты на стенде. Факты стенда — **[STATUS.md](STATUS.md)**. Эксплуатация и установка для человека — **[USER.md](USER.md)**. При расхождении с контрактом продукта верен контракт.
-
-Ночной прогон, догон одной базы и команды с флагами — **[NIGHTLY.md](NIGHTLY.md)**. Для такого запроса команды не собирать поиском по репозиторию.
+Факты стенда — **[STATUS.md](STATUS.md)**. Эксплуатация для человека — **[USER.md](USER.md)**. Ночной прогон и догон — **[NIGHTLY.md](NIGHTLY.md)** (команды не собирать поиском по репо).
 
 Живой стенд не переключать/не переустанавливать без явного разрешения. История чата не нужна.
 
 Обычные технические решения внутри этого документа — самостоятельно. Блокер — только нет доступа к стенду/данным или подтверждённая невозможность требования. Нужен доступ к **существующей реализации стенда** (команды дельты/FULL индексаторов); не выдумывать API.
 
-## 1. Что строим
+---
 
-Один внутренний веб-сервис для аналитиков по выгрузке УБД: метаданные, BSL; опционально Confluence, SDMS, MDD.
+## A. Вектор и приоритет
 
-- Git — только изменения (fetch + FF), не полная выгрузка каждый раз.
-- Индексаторы — дельта по возможности; FULL только по контракту индексатора (не еженочная норма).
+Вектор один. Репозиторий ставится на чистый Linux и поднимает контур. Ночь обновляет уже созданные профили и не сообщает успех без проверки.
+
+Правка уместна, только если двигает одно из двух, в этом порядке:
+
+1. Чистую установку: общий слой, один шаблон базы, `contour add-database`.
+2. Ночь профиля: выгрузка дошла, нужные слои проиндексированы, ревизия проверена, сбой одной базы можно повторить.
+
+Понятная ошибка, повтор одной базы и сохранность уже опубликованных исходников — когда без них ломается п.1 или п.2.
+
+Пять правил защиты (не расширять): непроверенный индекс не публикуется; писатель один, базы по очереди; сбой базы не гасит чат, общие MCP и соседние базы; секреты не в git и не в argv; живой стенд не трогают без явного «да».
+
+Не делать даже по ревью: защита от злонамеренного ввода и экзотических FS, второе поколение индексов, лишние копии данных, переписывание индексаторов, проверки, которые не меняют установку или ночь.
+
+## B. Граница комплекта
+
+Хост — Linux (WSL или сервер). Установщик не вызывает `wsl.exe` и не читает диск `C:`. Префикс `ai2-` и история правок этой машины в комплект не входят.
+
+**Всегда (общий слой):** Open WebUI, OmniRoute, MDD, SDMS, Confluence (tools в WebUI), оркестратор `contour`, `/srv/ai-contour`, `ai-contour.timer`. Проект compose общего слоя — `contour` (без `ai2-`).
+
+**На каждую базу:** code-index всегда; graph + Neo4j + query-builder — только если граф выбран. Источник: `git` | пакет | каталог. Контейнеры создаются выключенными, пока нет выгрузки. УБД / КБ / klon — примеры профилей.
+
+**Опционально на другой машине:** скрипт выгрузки 1С (Windows), на хост контура не ставится.
+
+Оркестратор `contour` — ночная половина комплекта, не отдельный проект.
+
+## C. База и ночь
+
+`contour add-database` создаёт профиль и выключенные контейнеры; `contour update` новые базы не выдумывает.
+
+Префикс → имена проекта/контейнеров/томов без `ai2-`. Пути: `/srv/ai-contour/sources/<имя>`, inbox `/srv/ai-contour/inbox/<имя>`. Порты — блок с шагом 100 от `8100`: graph `+1`, query `+9`, code-index `+11`. `compose create`, не `up`.
+
+| Источник | Выгрузка есть | Ревизия |
+| --- | --- | --- |
+| `git` | FF принёс коммиты | git SHA, маркер `.contour-revision` |
+| пакет | готовый пакет в inbox | ревизия пакета |
+| каталог | дерево с `.contour-revision` | текст маркера |
+
+Нет маркера у каталога → `failed` до индексации.
+
+`ai-contour.timer` 01:30 `Asia/Vladivostok`; окно записи 01:30 inclusive … 07:00 exclusive (observe). Базы строго по очереди, один lock. Нет выгрузки → `waiting` (не провал ночи). Нет новой выгрузки при опубликованной ревизии → тихий пропуск. Непроверенный индекс не публикуется.
+
+Сбои: `waiting`/пропуск — без алерта; `deferred`/`failed` — в ночном алерте; после failed индексации MCP базы остаётся закрытым, исходники на диске. Повтор: `contour update --database <имя>` или следующая ночь.
+
+## D. Установка (целевой продукт)
+
+На машине уже есть Linux, Docker, systemd. `bootstrap.sh` поднимает общий слой, ставит `ai-contour.timer` (enable — cutover), баз не создаёт. Чужие тома не копирует.
+
+Секреты хоста генерирует установщик (WebUI/OmniRoute/Neo4j/MCP). SDMS/Confluence — личные токены пользователя чата. API-ключ модели: пустой ответ не блокирует установку; иначе `contour register-model` / вопрос при bootstrap. Vision Bridge для помеченных провайдеров (сейчас `glm-5.3`).
+
+**Gap kit сейчас (не скрывать):** bootstrap ещё не поднимает полный общий слой как в §D; `add-database` нет; живой стенд на префиксе `ai2-` и занятых портах — см. [STATUS.md](STATUS.md). Правки оценивать: входит в комплект / нет / ещё не хватает.
+
+## E. Как изменение попадает в контур
+
+Три вида: **продукт** (увидит чистая установка) / **эта машина** (порт, `ai2-`, живой контейнер — в шаблон не переносить) / **идея** (нет абзаца здесь — в код не идёт).
+
+В код только продукт:
+
+1. Одна фраза (двигает §A п.1 или п.2; без «на этом стенде»).
+2. Слой: всегда / база / другая машина.
+3. Абзац в **этом** файле. Нет абзаца — нет кода.
+4. Код + тест на фразу в этом репо. Не ручная копия под `ai2-`.
+5. Локальная проверка.
+6. Стенд последним, только по явному «да».
+7. Один коммит на фразу: документ и код вместе.
+
+До кода агент показывает три строки (иначе работу не принимать): фраза / слой / какой абзац меняется.
+
+## F. Приёмка продукта (чистая машина)
+
+- Установка без баз: без `wsl.exe`/чтения `C:`; отвечают WebUI, OmniRoute, MDD; tools SDMS/Confluence без личных ключей; `contour validate`; таймер на месте; контейнеров баз нет.
+- Добавление базы: профиль без `ai2-`, выключенные MCP; в чате tools базы ещё нет.
+- Ночь: нет выгрузки → `waiting` без алерта; две базы по очереди в окне; сбой одной не гасит чат/соседей и не публикует мусор.
+
+**Не входит:** поколения индексов / blue-green; универсальный Windows-installer; переписывание индексаторов; установка Docker/systemd скриптом kit; переустановка живого стенда; дашборд/API управления без абзаца в §E.
+
+---
+
+## 1. Что строим (стенд / kit сейчас)
+
+Один внутренний веб-сервис для аналитиков: метаданные, BSL; опционально Confluence, SDMS, MDD, dns-docs.
+
+- Git — только изменения (fetch + FF).
+- Индексаторы — дельта по возможности; FULL только по контракту индексатора.
 - Одна рабочая копия и одни индексы; **вторых поколений нет**.
-- На **legacy-стенде** чтение УБД закрывается на время записи и открывается после проверки.
-- В **трёхбазовом contour** после частичной индексации отключать только затронутый инструмент; остальные независимые базы продолжают работать; непроверенный индекс не считать опубликованным (см. контракт продукта).
-- Живые Open WebUI и OmniRoute сохранить; переустановка/смена образов чат-слоя в миграцию **не** входят.
+- Multi-db: после частичной индексации отключать только затронутый инструмент; непроверенный индекс не опубликован.
+- Живые Open WebUI и OmniRoute сохранить; reinstall чат-слоя в миграцию **не** входит.
 
-**Не входит в legacy v1 на стенде:** поколения индексов, marketplace MCP/Skills, webhook, Golden Image, универсальный Windows-installer, HA. KB/`klon_opl` уже есть в nightly PS/ai2 и в schema v2 kit; запрет `kb`/`mdm` в validate относится к **legacy feature-flags**, не к профилям `databases.*` в contour v2. Skills/Tools **в комплекте** — markdown в `integrations/skills/` (не отдельный продукт).
+Skills/Tools в комплекте — markdown в `integrations/skills/` и код в `integrations/tools/` (не отдельный продукт). Запрет `kb`/`mdm` в validate — legacy feature-flags, не профили `databases.*` v2.
+
+Принятые решения чат-слоя (контракт в skills/tools, не отдельные design-md): skill `brainstorming`; MCP `dns-docs`; `rag.full_context=true` для вложений WebUI; hard-cap поиска SDMS/Confluence в tools выше soft-лимитов skills.
 
 ## 2. Принципы
 
@@ -29,34 +109,36 @@
 2. Один оркестратор; PowerShell не дублирует git/index.
 3. Одна копия данных; дельта по умолчанию.
 4. Незавершённый индекс не маскировать успехом.
-5. Legacy УБД: close reads перед записью; после сбоя закрытие удерживается. Contour multi-db: недоступен только затронутый инструмент; исходники сохранять для достройки/пересборки.
+5. Contour multi-db: недоступен только затронутый инструмент; исходники сохранять для достройки.
 6. Секреты не в образе и не в argv.
-7. Приоритет kit-работы: штатная ночь, восстановление, понятная ошибка, изоляция баз — не экзотическая FS-защита.
+7. Приоритет: штатная ночь, восстановление, понятная ошибка, изоляция баз.
 8. Чат-слой не трогать без явного задания.
 
 ## 3. Стек и пути
 
 | Слой | Решение |
 | --- | --- |
-| Хост | Windows 11 + WSL2 |
-| УБД (целевое) | `/srv/ai/ubd` на ext4 (не `/mnt/c`) |
-| Sync | Python в WSL + `systemd.timer` |
-| Состояние | SQLite `/srv/ai/state.db`, lock `/srv/ai/sync.lock` |
-| Пакет | `/opt/ai-sync/`, `config.yaml`, `bootstrap.sh` |
+| Хост (целевой) | Linux + Docker + systemd |
+| Хост (живой стенд) | Windows 11 + WSL2 |
+| Данные | `/srv/ai-contour/` (на стенде также `/srv/ai2`) |
+| Sync | Python + `ai-contour.timer` |
+| Состояние | SQLite под `/srv/ai-contour/state/`, lock под `locks/` |
+| Пакет | `/opt/ai-contour/`, `/etc/ai-contour/contour.yaml`, `bootstrap.sh` |
 
-Живой стенд (факт): projects `ai-stack`, `mcp_for_1c`, `bsl-indexer`; тома `ai-stack_*`, `mcp_for_1c_neo4j-data`, `bsl-indexer_bsl-indexer-home`. Не создавать project `ai-contour`.
+Живой стенд: префикс `ai2-*`, projects/тома — факт в [STATUS.md](STATUS.md). Не создавать пустой project `ai-contour` поверх живых томов без явного задания.
 
-Код: `controller/`. Адаптеры: `integrations/`. Stand gates: `checks/`. Vendor compose: `compose/` (их upstream README не схлопывать).
+Код: `controller/`. Адаптеры: `integrations/`. Stand gates: `checks/`. Vendor: `compose/`. Overlays: `deploy-ai2/`.
 
 ## 4. Конфиг (суть)
 
 См. [contour.example.yaml](contour.example.yaml). Ключевое:
 
-- окно `01:30–06:00` `Asia/Vladivostok`; вне окна — `deferred`, без старта новой записи; `schedule.observe_deadline: "07:00"` — предел наблюдения за уже запущенным писателем (см. §6.7);
-- `METADATA_MAX_ITERATIONS=1` (оверлей УБД) — осознанный trade-off: режем позднее насыщение `:INFERRED_TYPE` ради стабильности стенда и укладки FULL в ночь (~1.5–2.5+ ч, не SLA). Возврат на 2–3 итерации — только после замера peak RSS/длительности на 2–3 зелёных прогонах;
-- `duration_warn_seconds: null` не блокирует запись в окне (не hard-stop);
+- окно старта `01:30–06:00` `Asia/Vladivostok`; вне окна — `deferred`; `schedule.observe_deadline: "07:00"` — предел наблюдения за писателем (см. §6.7);
+- IdleProbe: `contour.idle_bsl` (in-process);
+- `METADATA_MAX_ITERATIONS=1` (оверлей УБД) — trade-off стабильности ночи;
+- `duration_warn_seconds: null` не hard-stop;
 - `alert.command` — один канал, текст на stdin;
-- `kb` / `mdm` в v1 — ошибка validate.
+- `kb` / `mdm` в legacy v1 flags — ошибка validate.
 
 ## 5. SQLite / ready
 
@@ -78,16 +160,16 @@ ready =
 
 1. `flock`; Docker ping; добить/наблюдать живые jobs. Если `reap` вернул `idle` (нет `busy`/`unknown`), осиротевшие `runs` (`finished_at IS NULL` после краша/ребута) закрываются как `failed`, `layer_state building` и `lifecycle indexing` → `failed`; `published_revision` не меняется. При `busy`/`unknown` — не трогать.
 2. Адаптеры probes/idle **до** close.
-3. **Close reads (graph и code_index — только мета-флаги):** `reads_close_requested:<db>:<layer>` / `reads_closed:<db>:<layer>` — метаданные активного окна записи оркестратора. Контейнер graph MCP **не** останавливается (`docker stop` убран); BSL code-index **не** отключается от WebUI-сети (WAL читается параллельно с индексом). `open_layer("graph")` сохраняет самовосстановление: если graph MCP остановлен извне — `docker start`, затем флаги сбрасываются. Источник истины о свежести — `database_state.lifecycle_status`, `layer_state`, `published_revision` и `ownership_report`. IdleProbe: `integrations/idle_bsl.sh`. Не `daemon stop` / не `docker stop bsl-indexer`.
-   **Принятое окно torn read:** вычисление графа идёт в RAM, MCP отдаёт целый вчерашний (stale) граф; в финальной записи Neo4j (`clear_metadata_layer` → `write_graph` → `clear_code_layer` → `write_code_graph`, порядка ~5 мин ночью) граф временно неполон — MCP помечает ответы `degraded` по `ownership_report`. Это осознанный компромисс вместо `docker stop` MCP.
-4. Watcher: не вырезать `[[paths]]` из `daemon.toml` (изоляция — сеть/флаги). Heal `.bak` при повреждении toml.
-5. **Activate = in-place** (git checkout / mirror) — тот же inode каталога. Не `published.replace(previous)`. Preserve `.code-index`.
-6. После activate: assert mount `/repos/SRC`; **`docker restart` только если assert упал**, не каждую ночь.
-7. Index на стабильном дереве; BSL без `--force` из лога; graph FULL только exit **3**. BSL: единственный писатель `index.db` — демон `bsl-indexer` (его watcher); Contour **не** вызывает `docker exec bsl-indexer index|clean`, а ждёт `ready` демона (≥2 опроса подряд) и проверяет `stats files > 0`.
-   **Observe deadline:** `schedule.window_*` гейтит только *старт*. Уже запущенный писатель наблюдается не дольше `min(runtime.writer_max_observe_seconds, до schedule.observe_deadline)`; по исчерпании Contour **останавливает** контейнер графа (`docker stop -t 30`), снимает лог, помечает job `failed` с синтетическим `exit_code = -15` (`NULL`, если stop не удался), `graph_full_needed` остаётся `1`, прогон `deferred`. `--force-window` снимает и окно, и `observe_deadline` (остаётся только `writer_max_observe_seconds`). Если дедлайн уже прошёл до старта — немедленный defer без запуска писателя.
-8. Verify; перед publish/open code_index — mount healthy + `index.db` не пустой; иначе не публиковать. Graph: `ownership_report.state == ok` (порог сирот `ORPHAN_ALARM_PCT = 1.0%`, не `orphan == 0`) — иначе не `mark_published`. После `WriterStillAlive`/`WriteWindowClosed`/сбоя после activate `reads.open()` вызывается всегда; run → `deferred`/`failed`, слой `failed`, публикации нет.
+3. **Close reads (graph и code_index — только мета-флаги):** `reads_close_requested:<db>:<layer>` / `reads_closed:<db>:<layer>`. Контейнер graph MCP **не** останавливается (`docker stop` убран); BSL **не** отключается от WebUI-сети. `open_layer("graph")`: если graph MCP остановлен извне — `docker start`, затем флаги сбрасываются. Источник истины о свежести — `database_state.lifecycle_status`, `layer_state`, `published_revision`, `ownership_report`. IdleProbe: `contour.idle_bsl`. Не `daemon stop` / не `docker stop bsl-indexer`.
+   **Torn read:** граф считается в RAM (MCP отдаёт вчерашний); короткая запись Neo4j (~5 мин) может быть `degraded` по `ownership_report` — осознанный компромисс вместо `docker stop` MCP.
+4. Watcher: не вырезать `[[paths]]` из `daemon.toml`. Heal `.bak` при повреждении toml.
+5. **Activate = in-place** (git checkout / mirror) — тот же inode. Preserve `.code-index`.
+6. После activate: assert mount `/repos/SRC`; **`docker restart` только если assert упал**.
+7. Index на стабильном дереве; BSL без `--force` из лога; graph FULL только exit **3**. BSL: единственный писатель `index.db` — демон; Contour ждёт `ready` (≥2 опроса) и `stats files > 0`, не вызывает `docker exec … index|clean`.
+   **Observe deadline:** окно гейтит только *старт*. Наблюдение ≤ `min(runtime.writer_max_observe_seconds, до observe_deadline)`; по исчерпании — `docker stop -t 30` писателя графа, job `failed` (`exit_code = -15`), `graph_full_needed=1`, прогон `deferred`. `--force-window` снимает окно и deadline (остаётся только `writer_max_observe_seconds`).
+8. Verify; перед publish/open code_index — mount healthy + непустой `index.db`. Graph: `ownership_report.state == ok` (`ORPHAN_ALARM_PCT = 1.0%`). После `WriterStillAlive`/`WriteWindowClosed`/сбоя после activate `reads.open()` всегда; run → `deferred`/`failed`, публикации нет.
 9. Prune legacy `*.prev-*` только если inode не смонтирован в BSL.
-10. Успех только при согласованных индексах; иначе не `published`, алерт. Identity-gate recovery не должна блокировать git fetch, если upstream уже впереди.
+10. Успех только при согласованных индексах; иначе не `published`, алерт. Identity-gate recovery не блокирует git fetch, если upstream уже впереди.
 
 ## 7. Запреты
 
@@ -97,9 +179,9 @@ ready =
 - Открыть MCP после bind-swap без reconcile индексов на одном SHA.
 - Секреты в доках / логах / argv.
 
-## 8. Приёмка (кратко)
+## 8. Приёмка стенда (кратко)
 
-Существующий пользователь WebUI; те же модели; УБД-инструменты отвечают; вне окна запись не стартует; kill оркестратора не даёт второго писателя; failed → алерт; graph MCP не гасится `docker stop` (окно записи = мета-флаги, возможен ~5-мин torn read с пометкой `degraded`), BSL MCP не ампутировать от чата.
+Существующий пользователь WebUI; те же модели; УБД-инструменты отвечают; вне окна запись не стартует; kill оркестратора не даёт второго писателя; failed → алерт; graph MCP не гасится `docker stop` на окно записи; BSL MCP не ампутировать от чата.
 
 ## 9. Статус
 

@@ -445,3 +445,72 @@ def test_git_prepare_returns_published_without_staging(tmp_path: Path):
     assert prepared.staged_path == published
     assert prepared.published_path == published
     assert not any(staging.rglob("*"))
+
+
+def test_wrong_existing_git_origin_does_not_silently_override_config(tmp_path: Path):
+    remote_a = tmp_path / "remote-a.git"
+    remote_b = tmp_path / "remote-b.git"
+    remote_a.mkdir()
+    remote_b.mkdir()
+    _git(remote_a, "init", "--bare")
+    _git(remote_b, "init", "--bare")
+    sources_root, staging, published = _layout(tmp_path)
+    _git(tmp_path, "clone", str(remote_a), str(published))
+    _git(published, "config", "user.email", "t@example.com")
+    _git(published, "config", "user.name", "T")
+    (published / "file.txt").write_text("from-a", encoding="utf-8")
+    _git(published, "add", "file.txt")
+    _git(published, "commit", "-m", "a")
+    _git(published, "push", "origin", "HEAD")
+    branch = _git(published, "symbolic-ref", "--short", "HEAD").stdout.strip()
+    provider = GitSourceProvider(
+        _git_config(published, str(remote_b), branch),
+        staging_root=staging,
+        published_path=published,
+        sources_root=sources_root,
+    )
+    with pytest.raises(SourceError, match="origin|remote"):
+        provider.prepare()
+
+
+def test_equivalent_file_uri_remote_matches_existing_origin(tmp_path: Path):
+    remote, _work, branch = _init_repo(tmp_path)
+    sources_root, staging, published = _layout(tmp_path)
+    _git(tmp_path, "clone", str(remote), str(published))
+    origin = _git(published, "remote", "get-url", "origin").stdout.strip()
+    provider = GitSourceProvider(
+        _git_config(published, Path(origin).resolve().as_uri(), branch),
+        staging_root=staging,
+        published_path=published,
+        sources_root=sources_root,
+    )
+    prepared = provider.prepare()
+    assert prepared.revision
+    assert prepared.staged_path == published
+
+
+def test_git_failure_does_not_leak_remote_userinfo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    remote, _work, branch = _init_repo(tmp_path)
+    sources_root, staging, published = _layout(tmp_path)
+    _git(tmp_path, "clone", str(remote), str(published))
+    provider = GitSourceProvider(
+        _git_config(published, str(remote), branch),
+        staging_root=staging,
+        published_path=published,
+        sources_root=sources_root,
+    )
+
+    def leaky_fetch(repo):
+        raise subprocess.CalledProcessError(
+            128,
+            ["git", "fetch", "https://user:s3cret@example.invalid/repo.git"],
+            stderr="fatal: https://user:s3cret@example.invalid/repo.git",
+        )
+
+    monkeypatch.setattr("contour.gitutil.fetch", leaky_fetch)
+    with pytest.raises(SourceError) as caught:
+        provider.prepare()
+    assert "s3cret" not in str(caught.value)
+    assert caught.value.__cause__ is None

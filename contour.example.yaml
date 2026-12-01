@@ -76,7 +76,7 @@ databases:
       code_index_volume: ai2-bsl-kb-home
     adapters:
       idle_probe:
-        - /opt/ai-contour/integrations/idle_bsl.sh
+        - contour.idle_bsl
       code_index:
         check_bsl:
           - /opt/ai-contour/integrations/probe_code_index.sh
@@ -125,7 +125,7 @@ databases:
       code_index_volume: ai2-bsl-klon-opl-home
     adapters:
       idle_probe:
-        - /opt/ai-contour/integrations/idle_bsl.sh
+        - contour.idle_bsl
       code_index:
         check_bsl:
           - /opt/ai-contour/integrations/probe_code_index.sh
@@ -169,7 +169,7 @@ databases:
       code_index_volume: ai2-bsl-ubd-home
     adapters:
       idle_probe:
-        - /opt/ai-contour/integrations/idle_bsl.sh
+        - contour.idle_bsl
       code_index:
         check_bsl:
           - /opt/ai-contour/integrations/probe_code_index.sh

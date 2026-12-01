@@ -4,7 +4,7 @@
 **When:** После PASS catch-up + user-facing verify. Task 12 Steps 7–9.  
 **STAND ONLY.** Без явного разрешения оператора — не выполнять.
 
-См. также оглавление процедур [`README.md`](README.md) и gates [`stand_watch_pause.md`](stand_watch_pause.md), [`stand_close_reads.md`](stand_close_reads.md). Эксплуатация после миграции — [USER.md](../USER.md).
+См. также оглавление процедур [`README.md`](README.md) и gate [`stand_close_reads.md`](stand_close_reads.md). Эксплуатация после миграции — [USER.md](../USER.md).
 
 ---
 
@@ -81,8 +81,7 @@ Get-ScheduledTask -TaskName 'UBD Config Sync' | Select-Object TaskName, State
 # Keep KB / klon_opl *export* tasks if they only publish packages to inbox
 
 # Prefer direct GitLab remote in contour.yaml (token in /srv/ai-contour/secrets/git-credentials).
-# Only if remote is still a Windows path mirror, register git-only sync:
-#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\MCP\ubd_index\Register-UbdGitSync.ps1
+# Windows UBD git-mirror sync scripts are removed from the kit; do not re-enable UBD Config* tasks.
 ```
 
 Disable запрещает **будущие** старты. Уже бегущий PS/indexer продолжит работу — см. wait.

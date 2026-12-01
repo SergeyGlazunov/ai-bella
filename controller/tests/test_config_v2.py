@@ -42,7 +42,7 @@ storage:
   graph_volume: mcp_for_1c_neo4j-data
   code_index_volume: bsl-indexer_bsl-indexer-home
 adapters:
-  idle_probe: [/opt/ai-contour/integrations/idle_bsl.sh]
+  idle_probe: [contour.idle_bsl]
   code_index:
     check_bsl: [/opt/ai-contour/integrations/probe_code_index.sh, present, "{path}"]
     check_deletion: [/opt/ai-contour/integrations/probe_code_index.sh, absent, "{path}"]

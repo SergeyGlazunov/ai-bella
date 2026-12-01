@@ -14,4 +14,7 @@ target2/
 node_modules/
 npm/
 docs/
+CHANGELOG.md
+CHANGELOG_EN.md
+CHANGELOG*.md
 deploy/docker/repos/

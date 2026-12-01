@@ -42,7 +42,7 @@ databases:
       graph_volume: ai2-neo4j-ubd-data
       code_index_volume: ai2-bsl-ubd-home
     adapters:
-      idle_probe: ["/opt/ai-contour/integrations/idle_bsl.sh"]
+      idle_probe: ["contour.idle_bsl"]
       code_index:
         check_bsl: ["/opt/ai-contour/integrations/probe_code_index.sh", "present", "{path}"]
         check_deletion: ["/opt/ai-contour/integrations/probe_code_index.sh", "absent", "{path}"]
@@ -73,7 +73,7 @@ databases:
       graph_volume: ai2-neo4j-kb-data
       code_index_volume: ai2-bsl-kb-home
     adapters:
-      idle_probe: ["/opt/ai-contour/integrations/idle_bsl.sh"]
+      idle_probe: ["contour.idle_bsl"]
       code_index:
         check_bsl: ["/opt/ai-contour/integrations/probe_code_index.sh", "present", "{path}"]
         check_deletion: ["/opt/ai-contour/integrations/probe_code_index.sh", "absent", "{path}"]
@@ -104,7 +104,7 @@ databases:
       graph_volume: ""
       code_index_volume: ai2-bsl-klon-opl-home
     adapters:
-      idle_probe: ["/opt/ai-contour/integrations/idle_bsl.sh"]
+      idle_probe: ["contour.idle_bsl"]
       code_index:
         check_bsl: ["/opt/ai-contour/integrations/probe_code_index.sh", "present", "{path}"]
         check_deletion: ["/opt/ai-contour/integrations/probe_code_index.sh", "absent", "{path}"]

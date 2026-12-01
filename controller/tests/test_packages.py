@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import socket
 from pathlib import Path
 
 import pytest
@@ -199,3 +201,20 @@ def test_claim_package_uses_atomic_rename(tmp_path: Path, monkeypatch: pytest.Mo
     assert calls, "claim must use Path.replace for same-filesystem atomic rename"
     assert calls[0][0] == validated.path
     assert calls[0][1] == dest
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux filesystem case")
+def test_fifo_cannot_be_accepted_unhashed(tmp_path: Path):
+    pkg = _make_package(tmp_path)
+    os.mkfifo(pkg / "src" / "unhashed-fifo")
+    with pytest.raises(PackageError):
+        validate_package(pkg, ALLOWED)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux filesystem case")
+def test_unix_socket_cannot_be_accepted_unhashed(tmp_path: Path):
+    pkg = _make_package(tmp_path)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(pkg / "src" / "unhashed-socket"))
+        with pytest.raises(PackageError):
+            validate_package(pkg, ALLOWED)

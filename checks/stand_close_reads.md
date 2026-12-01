@@ -96,13 +96,13 @@ docker top bsl-indexer | grep -Eq '[b]sl-indexer serve' && echo serve-alive
 ## 4. Prove BSL server idle (IdleProbe)
 
 ```bash
-# From kit root; Git Bash needs MSYS_NO_PATHCONV=1
-./integrations/idle_bsl.sh
+# From kit root (venv / PYTHONPATH=controller/src)
+python3 -c 'from contour.bsl_ctl import idle_bsl; import os, sys; sys.exit(0 if idle_bsl(os.environ.get("BSL_CONTAINER", "bsl-indexer")) else 1)'
 # Pass: exit 0
 # Fail: exit 1 (fail-closed)
 ```
 
-Тот же скрипт — `docker.idle_probe` для `wait_server_idle`. Sleep-N is **not** drain. `wait_server_idle` больше не требует остановки graph MCP.
+В конфиге IdleProbe — `contour.idle_bsl` (in-process, без shell-shim). Sleep-N is **not** drain. `wait_server_idle` больше не требует остановки graph MCP.
 
 ---
 

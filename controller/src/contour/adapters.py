@@ -160,9 +160,14 @@ class CommandEngine:
             return self._runner.run(cmd, timeout=timeout)
 
     def idle_probe(self) -> bool:
-        # Prefer in-process Python for the kit idle script (no bash→python dance).
+        # In-process BSL idle: contour.idle_bsl (and legacy idle_bsl.sh path).
         cmd0 = str(self._idle_cmd[0]) if self._idle_cmd else ""
-        if cmd0.replace("\\", "/").endswith("idle_bsl.sh"):
+        normalized = cmd0.replace("\\", "/")
+        if (
+            cmd0 in {"contour.idle_bsl", "idle_bsl"}
+            or normalized.endswith("idle_bsl.sh")
+            or normalized.endswith("/idle_bsl")
+        ):
             from contour.bsl_ctl import idle_bsl
 
             container = (

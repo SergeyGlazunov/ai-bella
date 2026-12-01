@@ -167,10 +167,7 @@ if [ -f "$ROOT/integrations/alert.sh.example" ] && [ ! -f "$DEST/alert.sh" ]; th
 fi
 ensure_alert_permissions
 
-if [ -f "$DEST/integrations/idle_bsl.sh" ]; then
-  chmod 755 "$DEST/integrations/idle_bsl.sh"
-fi
-for probe in probe_code_index.sh probe_graph.sh reload_bsl_watch.sh; do
+for probe in probe_code_index.sh probe_graph.sh; do
   if [ -f "$DEST/integrations/$probe" ]; then
     chmod 755 "$DEST/integrations/$probe"
   fi

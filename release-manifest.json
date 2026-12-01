@@ -23,7 +23,6 @@
     "compose/bsl-indexer/crates/",
     "compose/bsl-indexer/deploy/docker/Dockerfile",
     "deploy-ai2/",
-    "integrations/idle_bsl.sh",
     "integrations/skills/webui/",
     "integrations/skills/cursor/",
     "checks/",
